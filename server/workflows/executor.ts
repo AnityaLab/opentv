@@ -2109,6 +2109,7 @@ export class WorkflowExecutor {
           if (guarded && !pending) await images.settleImageReceipt(file, current, receipt);
           const batchKey = verified?.batchKey ?? imageFingerprint;
           changedImage = !!pending && pending.inputFingerprint !== batchKey;
+          if (pending && !changedImage && verified?.submittedPrompt) combinedPrompt = verified.submittedPrompt;
           batch = new images.ImageBatch(file, current, requestedCount, batchKey,
             manualMedia, jobId, guarded ? receipt.completionDigest : undefined, pending, choice?.action === 'all');
           if (!pending) batch.rememberExpand(validationContext.expandInput?.expand);

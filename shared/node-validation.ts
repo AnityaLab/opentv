@@ -1,6 +1,6 @@
 import { upscaleInputIssue, videoUpscaleProtocol } from './video-upscale.ts';
-import { lockedReferenceImages, workflowLevels, referencePlan, withReferenceDependencies, assetEntryKey, isFramePort, upstreamTextParts, connectedImageAssets, referenceRoleConflict } from './canvas-inputs.ts';
-export { upstreamTextParts, connectedImageAssets, referenceRoleConflict } from './canvas-inputs.ts';
+import { canvasMediaInputs, lockedReferenceImages, workflowLevels, referencePlan, withReferenceDependencies, assetEntryKey, isFramePort, upstreamTextParts, connectedImageAssets, referenceRoleConflict } from './canvas-inputs.ts';
+export { canvasMediaInputs, upstreamTextParts, connectedImageAssets, referenceRoleConflict } from './canvas-inputs.ts';
 import { referenceImageIssue, referenceIssue, referenceLinkIssue, referenceProtocol, unsupportedReferenceOptions, validReferenceLinks } from './video-references.ts';
 import singleImage from './single-reference-image.json' with { type: 'json' };
 import referenceLinkCopy from './reference-link-copy.json' with { type: 'json' };
@@ -10,7 +10,7 @@ import { explicitFrameIssue, resolveFirstLastFrameEntries } from './video-frames
 export { explicitFrameIssue, resolveFirstLastFrameEntries } from './video-frames.ts';
 import { consistencyCharacterAmbiguityIssue, entitiesForId, hasConsistencyPrompt } from './entity-references.ts';
 import characterAmbiguityCopy from './character-ambiguity-copy.json' with { type: 'json' };
-import { canvasFrameIssue, plannedInputPaths } from './video-frames.ts';
+import { canvasFrameIssue } from './video-frames.ts';
 import { BRAND } from './brand.ts';
 import { canvasPortMode, getNodeOutputPorts } from './canvas-ports.ts';
 import { hasAnySelectedPreset } from './node-presets.ts';
@@ -1245,93 +1245,6 @@ export function validateCanvasNodeMediaHealth(
     nodeType: effectiveNode.type,
     ...(effectiveNode.data.mode ? { mode: effectiveNode.data.mode } : {}),
   };
-}
-
-export function canvasMediaInputs(
-  effectiveNode: CanvasNode,
-  incomingEntries: ReturnType<typeof getOrderedIncomingEntries>,
-  planned?: ReadonlySet<string>,
-) {
-  const imageEntries: Array<{ key: string; role?: AssetRole; targetHandle?: string }> = [];
-  const seenVideoKeys = new Set<string>();
-  const seenAudioKeys = new Set<string>();
-  let directVideoCount = 0;
-  let directAudioCount = 0;
-
-  for (const { edge, source: up } of incomingEntries) {
-    if (!up?.data) continue;
-    const targetHandle = edge.targetHandle?.trim() || undefined;
-    const willRunUpstream = Boolean(planned?.has(up.id));
-    const imageAssets = connectedImageAssets(up, effectiveNode.type, targetHandle);
-    if (imageAssets) {
-      if (willRunUpstream) {
-        for (const key of plannedInputPaths(effectiveNode, up)) imageEntries.push({ key, targetHandle });
-      } else {
-        for (const ref of imageAssets) {
-          if (ref.kind !== 'image' || !assetEntryKey(ref)) continue;
-          imageEntries.push({ key: assetEntryKey(ref), role: ref.role, targetHandle });
-        }
-      }
-    }
-    if (up.type === 'video' || up.type === 'editor') {
-      if (willRunUpstream) {
-        const key = `__planned_video__:${up.id}`;
-        if (!seenVideoKeys.has(key)) {
-          seenVideoKeys.add(key);
-          directVideoCount += 1;
-        }
-      } else {
-        const refs = (
-          up.data.outputAssets?.length
-            ? up.data.outputAssets
-            : up.data.inputAssets ?? []
-        ).filter((r) => r.kind === 'video' && Boolean(assetEntryKey(r)));
-        for (const ref of refs) {
-          const key = `${up.id}:${ref.id}:${ref.relativePath}`;
-          if (!seenVideoKeys.has(key)) {
-            seenVideoKeys.add(key);
-            directVideoCount += 1;
-          }
-        }
-      }
-    }
-    if (up.type === 'audio') {
-      if (willRunUpstream) {
-        const key = `__planned_audio__:${up.id}`;
-        if (!seenAudioKeys.has(key)) {
-          seenAudioKeys.add(key);
-          directAudioCount += 1;
-        }
-      } else {
-        const refs = (
-          up.data.outputAssets?.length
-            ? up.data.outputAssets
-            : up.data.inputAssets ?? []
-        ).filter((r) => r.kind === 'audio' && Boolean(assetEntryKey(r)));
-        for (const ref of refs) {
-          const key = `${up.id}:${ref.id}:${ref.relativePath}`;
-          if (!seenAudioKeys.has(key)) {
-            seenAudioKeys.add(key);
-            directAudioCount += 1;
-          }
-        }
-      }
-    }
-  }
-
-  for (const ownRef of effectiveNode.data.inputAssets ?? []) {
-    const key = assetEntryKey(ownRef);
-    if (!key) continue;
-    if (ownRef.kind === 'image') {
-      imageEntries.push({ key, role: ownRef.role });
-    } else if (ownRef.kind === 'video') {
-      directVideoCount += 1;
-    } else if (ownRef.kind === 'audio') {
-      directAudioCount += 1;
-    }
-  }
-
-  return { imageEntries, directVideoCount, directAudioCount };
 }
 
 export function validateCanvasNodeInputs(

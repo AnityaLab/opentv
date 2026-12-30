@@ -159,6 +159,7 @@ export async function mediaRetry(store: ProjectStore, projectId: string, canvasI
     ? await verifiedLegacyFingerprint(store, project, canvas, node, inputs, snapshot.prompts) : undefined;
   const same = snapshot.total === total && !!key && (key === snapshot.inputFingerprint || (!!legacy && legacy === snapshot.inputFingerprint));
   const batchKey = same ? snapshot.inputFingerprint : undefined;
+  const submittedPrompt = same && legacy ? snapshot.prompts[0] : undefined;
   const { pending, saved, prior, video, retire } = snapshot;
   const age = Date.now() - (pending?.firstSubmittedAt ?? NaN);
   let state: MediaRetry['state'] = 'check';
@@ -173,7 +174,7 @@ export async function mediaRetry(store: ProjectStore, projectId: string, canvasI
   }
   const version = digest(JSON.stringify([projectId, canvasId, nodeId, node.type, node.data.lastJobId, key, batchKey, state, snapshot.records]));
   const view: MediaRetry = { version, state, total, remaining: same ? total - saved : total };
-  return { view, key, batchKey, prior, video, saved, inputs, retire };
+  return { view, key, batchKey, submittedPrompt, prior, video, saved, inputs, retire };
 }
 
 export async function verifyMediaChoice(store: ProjectStore, projectId: string, canvasId: string, nodeId: string,
@@ -186,7 +187,7 @@ export async function verifyMediaChoice(store: ProjectStore, projectId: string, 
   if (current && current.view.version === choice.version) {
     const { state } = current.view;
     if (choice.action === 'recover' && (state === 'lookup' || (state === 'retry' && (!prepared || prepared === current.key)))) {
-      return { batchKey: prepared === current.key ? current.batchKey : undefined };
+      return prepared === current.key ? { batchKey: current.batchKey, submittedPrompt: current.submittedPrompt } : undefined;
     }
     const key = choice.action === 'all' && reviewed && current.inputs
       ? fingerprint({ ...current.inputs, inputs: { ...current.inputs.inputs, ...reviewed } })

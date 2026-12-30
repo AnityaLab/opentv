@@ -365,3 +365,41 @@ test('changing a repaired character selection invalidates a pending fill', async
   assert.equal((await f.submit(choice)).status, 409);
   assert.deepEqual(f.keys(), keys);
 });
+
+for (const scenario of ['unchanged', 'reordered', 'missing prompt']) {
+  test(`recovering image two of a main batch checks submitted instructions (${scenario})`, async t => {
+    const f = await setup(t, 'image', 3);
+    const { args, store, state } = f;
+    const ids = [args[0], args[1]] as const;
+    for (const prompt of ['North', 'South']) {
+      const { node } = await store.addNode(...ids, { type: 'text', data: { prompt } });
+      await store.connectNodes(...ids, { source: node.id, target: args[2], sourceHandle: 'out_text', targetHandle: 'prompt' });
+    }
+    state.onImageSubmitted = () => { state.imagePollUnauthorized = state.imageTasks === 2; };
+    assert.ok(!(await f.submit()).ok);
+    f.clear();
+    state.imagePollUnauthorized = false;
+    await useMainFingerprint(f);
+    const canvas = await store.getCanvas(...ids);
+    const [first] = canvas.nodes[0].data.takeHistory!;
+    if (scenario === 'reordered') await store.updateCanvas(...ids, { nodes: canvas.nodes.reverse() });
+    if (scenario === 'missing prompt') await store.updateNode(...args, { data: { takeHistory: [{ ...first, prompt: '' }] } });
+    const keys = f.keys();
+    assert.equal(keys.length, 2);
+    assert.equal((await f.submit(await f.choose('recover'))).status, 200);
+    assert.deepEqual(f.keys(), keys);
+    const retry = await f.view();
+    if (scenario !== 'unchanged') {
+      assert.equal(retry?.state, 'changed');
+      assert.equal((await f.submit(await f.choose())).status, 409);
+      assert.deepEqual(f.keys(), keys);
+      return;
+    }
+    assert.equal(retry?.state, 'partial');
+    assert.equal(retry.remaining, 1);
+    assert.equal((await store.getCanvas(...ids)).nodes[0].data.takeHistory![1].prompt, first.prompt);
+    assert.equal((await f.submit(await f.choose())).status, 200);
+    assert.deepEqual(f.keys(), [...keys, keys[0]!.replace('-b0-', '-b2-')]);
+    assert.equal((await store.getCanvas(...ids)).nodes[0].data.outputAssets?.length, 3);
+  });
+}

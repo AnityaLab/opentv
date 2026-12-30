@@ -1,4 +1,5 @@
 import { composePrompt } from './run-prompt.ts';
+import { priorState } from '../remake/production-review.ts';
 import { transientExecutionKeys } from './node-status.ts';
 import { imageInputKey } from '../../shared/rejected-image.ts';
 import { isVideoEditOrder, workflowEditOrders } from '../../shared/video-order-inputs.ts';
@@ -121,7 +122,9 @@ export function fingerprint(snapshot: Awaited<ReturnType<typeof captureRunInputs
 export async function verifiedLegacyFingerprint(store: ProjectStore, project: ProjectMetadata, canvas: CanvasDocument,
   node: CanvasNode, snapshot: Awaited<ReturnType<typeof captureRunInputs>>, submitted: readonly (string | undefined)[]) {
   if (!snapshot.instructions || !submitted.length || !submitted[0]) return;
-  const prompt = await composePrompt(store, project, canvas, node, snapshot.instructions);
+  const base = await composePrompt(store, project, canvas, node, snapshot.instructions);
+  const state = project.adaptationMeta && project.tags?.includes('adaptation') ? priorState(canvas, node.id) : undefined;
+  const prompt = state ? base + '\n' + state.prompt : base;
   if (submitted.every(value => value === prompt)) return fingerprint({ ...snapshot, instructions: undefined });
 }
 

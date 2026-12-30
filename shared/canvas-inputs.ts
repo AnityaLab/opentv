@@ -3,7 +3,7 @@ import { canonicalizeVideoMode } from './model-capabilities.ts';
 import { isManualStoryboard } from './canvas-ports.ts';
 import { getOrderedIncomingEntries } from './media-refs.ts';
 import { storyboardText } from './scene-dialogue.ts';
-import type { AssetRef, CanvasDocument, CanvasNode, NodeType, StoryEntity } from './types.ts';
+import type { AssetRef, AssetRole, CanvasDocument, CanvasNode, NodeType, StoryEntity } from './types.ts';
 
 function connectedText(source: CanvasNode, target?: NodeType, canvas?: CanvasDocument, planned?: ReadonlySet<string>) {
   const { data } = source;
@@ -132,6 +132,98 @@ export function referencePlan(canvas: CanvasDocument | undefined, node: CanvasNo
   }
   return { batched, images,
     videos: kinds.filter(k => k === 'video'), audio: kinds.filter(k => k === 'audio') };
+}
+
+// A video receives every output of a connected image batch.
+export function plannedInputPaths(node: CanvasNode, source: CanvasNode) {
+  return node.type === 'video' ? plannedImagePaths(source) : [`__planned_image__:${source.id}`];
+}
+
+export function canvasMediaInputs(
+  effectiveNode: CanvasNode,
+  incomingEntries: ReturnType<typeof getOrderedIncomingEntries>,
+  planned?: ReadonlySet<string>,
+) {
+  const imageEntries: Array<{ key: string; role?: AssetRole; targetHandle?: string }> = [];
+  const seenVideoKeys = new Set<string>();
+  const seenAudioKeys = new Set<string>();
+  let directVideoCount = 0;
+  let directAudioCount = 0;
+
+  for (const { edge, source: up } of incomingEntries) {
+    if (!up?.data) continue;
+    const targetHandle = edge.targetHandle?.trim() || undefined;
+    const willRunUpstream = Boolean(planned?.has(up.id));
+    const imageAssets = connectedImageAssets(up, effectiveNode.type, targetHandle);
+    if (imageAssets) {
+      if (willRunUpstream) {
+        for (const key of plannedInputPaths(effectiveNode, up)) imageEntries.push({ key, targetHandle });
+      } else {
+        for (const ref of imageAssets) {
+          if (ref.kind !== 'image' || !assetEntryKey(ref)) continue;
+          imageEntries.push({ key: assetEntryKey(ref), role: ref.role, targetHandle });
+        }
+      }
+    }
+    if (up.type === 'video' || up.type === 'editor') {
+      if (willRunUpstream) {
+        const key = `__planned_video__:${up.id}`;
+        if (!seenVideoKeys.has(key)) {
+          seenVideoKeys.add(key);
+          directVideoCount += 1;
+        }
+      } else {
+        const refs = (
+          up.data.outputAssets?.length
+            ? up.data.outputAssets
+            : up.data.inputAssets ?? []
+        ).filter((r) => r.kind === 'video' && Boolean(assetEntryKey(r)));
+        for (const ref of refs) {
+          const key = `${up.id}:${ref.id}:${ref.relativePath}`;
+          if (!seenVideoKeys.has(key)) {
+            seenVideoKeys.add(key);
+            directVideoCount += 1;
+          }
+        }
+      }
+    }
+    if (up.type === 'audio') {
+      if (willRunUpstream) {
+        const key = `__planned_audio__:${up.id}`;
+        if (!seenAudioKeys.has(key)) {
+          seenAudioKeys.add(key);
+          directAudioCount += 1;
+        }
+      } else {
+        const refs = (
+          up.data.outputAssets?.length
+            ? up.data.outputAssets
+            : up.data.inputAssets ?? []
+        ).filter((r) => r.kind === 'audio' && Boolean(assetEntryKey(r)));
+        for (const ref of refs) {
+          const key = `${up.id}:${ref.id}:${ref.relativePath}`;
+          if (!seenAudioKeys.has(key)) {
+            seenAudioKeys.add(key);
+            directAudioCount += 1;
+          }
+        }
+      }
+    }
+  }
+
+  for (const ownRef of effectiveNode.data.inputAssets ?? []) {
+    const key = assetEntryKey(ownRef);
+    if (!key) continue;
+    if (ownRef.kind === 'image') {
+      imageEntries.push({ key, role: ownRef.role });
+    } else if (ownRef.kind === 'video') {
+      directVideoCount += 1;
+    } else if (ownRef.kind === 'audio') {
+      directAudioCount += 1;
+    }
+  }
+
+  return { imageEntries, directVideoCount, directAudioCount };
 }
 
 export function workflowLevels(canvas: CanvasDocument, nodes: CanvasNode[]) {
