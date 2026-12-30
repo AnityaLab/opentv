@@ -219,6 +219,26 @@ function matchCatalogModel(
   const byModality = models.filter(
     (entry) => entry.modality === modality && (!providerId || entry.providerId === providerId),
   );
+  const pinnedCompatible = Boolean(providerId && isCompatibleProviderId(providerId, models, providers));
+  if (trimmed.startsWith('opendesign:') && !(modality !== 'text' && pinnedCompatible)) {
+    const account = byModality.filter(m => m.providerKind === 'opendesign-account');
+    if (!account.length) return undefined;
+    const exactAccount = account.filter(m => m.id === trimmed);
+    if (exactAccount.length) {
+      return exactAccount.find(isModelAvailable) ?? exactAccount[0];
+    }
+    const lowerTrimmed = trimmed.toLowerCase();
+    if (modality !== 'text') {
+      const aliasAccount = account.find(m => m.aliases?.some(alias => alias.toLowerCase() === lowerTrimmed));
+      if (aliasAccount) return aliasAccount;
+    }
+    const directAccount = account.filter(m => m.id.toLowerCase() === lowerTrimmed);
+    if (directAccount.length) {
+      return directAccount.find(isModelAvailable) ?? directAccount[0];
+    }
+    return undefined;
+  }
+
   // Catalog presence does not require a unique dispatch route.
   const exact = (id: string) => {
     const matches = byModality.filter(m => m.id === id);
@@ -227,7 +247,6 @@ function matchCatalogModel(
   const literal = exact(trimmed);
   if (literal) return literal;
 
-  const pinnedCompatible = Boolean(providerId && isCompatibleProviderId(providerId, models, providers));
   const prefix = compatiblePrefixForModel(trimmed, modality, models, providers, pinnedCompatible);
   if (modality !== 'text' && (prefix || pinnedCompatible)) {
     // Explicit compatible routes use the provider's own IDs and aliases, even for preset names.

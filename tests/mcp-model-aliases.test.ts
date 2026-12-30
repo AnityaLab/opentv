@@ -795,3 +795,185 @@ test('pinned compatible image models preserve the provider prefix even for curat
   );
   assert.equal((await store.getCanvas(project.id, canvas.id)).revision, savedDisabled.revision);
 });
+
+test('account-prefixed IDs stay restricted to account resolution across text, image, video, and audio', async t => {
+  for (const modality of ['text', 'image', 'video', 'audio'] as const) {
+    const northAlias: ModelDescriptor = {
+      ...studio, id: `north-${modality}`, providerId: 'north', modality, aliases: ['opendesign:gone'],
+    };
+    const southAlias: ModelDescriptor = {
+      ...northAlias, id: `south-${modality}`, providerId: 'south',
+    };
+    const northLiteral: ModelDescriptor = {
+      ...northAlias, id: 'opendesign:gone', aliases: [],
+    };
+    const unrelatedAccount: ModelDescriptor = {
+      ...studio, id: 'opendesign:gone-pro', providerId: 'opendesign-account',
+      providerKind: 'opendesign-account', modality, aliases: [], available: true,
+    };
+    const unavailableAccount: ModelDescriptor = {
+      ...unrelatedAccount, id: 'opendesign:gone', available: false,
+    };
+    const availableAccount: ModelDescriptor = {
+      ...unavailableAccount, available: true,
+    };
+
+    for (const models of [
+      [northAlias, southAlias],
+      [southAlias, northAlias],
+      [northAlias],
+      [northLiteral],
+      [northAlias, southAlias, unrelatedAccount],
+    ]) {
+      assert.deepEqual(
+        await warnings('opendesign:gone', models, undefined, modality),
+        [['model_not_found', 'opendesign:gone']],
+      );
+    }
+    assert.deepEqual(
+      await warnings('opendesign:gone', [northAlias, southAlias, unavailableAccount], undefined, modality),
+      [['model_unavailable', 'opendesign:gone']],
+    );
+    assert.deepEqual(
+      await warnings('opendesign:gone', [northAlias, southAlias, availableAccount], undefined, modality),
+      [],
+    );
+
+    // Uppercase prefix is not an account prefix in ProviderService.resolveModel:
+    // text matches compatible aliases even across two providers, while media rejects ambiguous aliases
+    // and resolves a unique compatible alias.
+    assert.deepEqual(
+      await warnings('OPENDESIGN:gone', [northAlias, southAlias, unrelatedAccount], undefined, modality),
+      modality === 'text' ? [] : [['model_not_found', 'OPENDESIGN:gone']],
+    );
+    assert.deepEqual(
+      await warnings('OPENDESIGN:gone', [northAlias, unrelatedAccount], undefined, modality),
+      [],
+    );
+  }
+
+  // End-to-end MCP + ProviderService.resolveModel parity check with two enabled compatible providers
+  // sharing the alias `opendesign:gone` and no matching OpenDesign account model.
+  const { studio: app } = await createTv104Fixture(t);
+  const { store, providers, executor } = app;
+  await providers.setActiveOpenDesignWorkspace('ws_plus');
+  await providers.upsertProvider({ id: 'atlascloud', enabled: false });
+  await providers.upsertProvider({ id: 'openai', enabled: false });
+
+  const makeCompatibleModels = (providerId: string): ModelDescriptor[] => [
+    { ...studio, id: `${providerId}-chat`, providerId, modality: 'text', categories: ['LLM'], aliases: ['opendesign:gone'] },
+    { ...studio, id: `${providerId}-img`, providerId, modality: 'image', supportedModes: ['text-to-image'], aliases: ['opendesign:gone'] },
+    { ...studio, id: `${providerId}-vid`, providerId, modality: 'video', supportedModes: ['text-to-video'], aliases: ['opendesign:gone'] },
+    {
+      ...studio, id: `${providerId}-aud`, providerId, modality: 'audio',
+      categories: ['TEXT-TO-SPEECH'], supportedModes: ['text-to-speech'], aliases: ['opendesign:gone'],
+      capabilities: { voices: ['alloy'], defaultVoice: 'alloy' },
+    },
+  ];
+  const northUrl = await startCompatibleCatalogServer(t, [
+    { id: 'north-chat', type: 'text' },
+    { id: 'north-img', type: 'image' },
+    { id: 'north-vid', type: 'video' },
+    { id: 'north-aud', type: 'audio' },
+  ]);
+  const southUrl = await startCompatibleCatalogServer(t, [
+    { id: 'south-chat', type: 'text' },
+    { id: 'south-img', type: 'image' },
+    { id: 'south-vid', type: 'video' },
+    { id: 'south-aud', type: 'audio' },
+  ]);
+  await providers.upsertProvider({
+    id: 'north', kind: 'openai-compatible', name: 'North', enabled: true,
+    baseUrl: northUrl, apiKey: 'fixture', customModels: makeCompatibleModels('north'),
+  });
+  await providers.upsertProvider({
+    id: 'south', kind: 'openai-compatible', name: 'South', enabled: true,
+    baseUrl: southUrl, apiKey: 'fixture', customModels: makeCompatibleModels('south'),
+  });
+
+  const modalities = [
+    { id: 'txt', modality: 'text' as const, extra: { mode: 'llm' } },
+    { id: 'img', modality: 'image' as const, extra: { mode: 'text-to-image' } },
+    { id: 'vid', modality: 'video' as const, extra: { mode: 'text-to-video' } },
+    { id: 'aud', modality: 'audio' as const, extra: { mode: 'text-to-speech', dialogueText: 'Hello' } },
+  ];
+
+  for (const { modality } of modalities) {
+    await assert.rejects(
+      providers.resolveModel('opendesign:gone', modality),
+      { name: 'ModelUnavailableError', modelId: 'opendesign:gone' },
+    );
+    if (modality === 'text') {
+      const upper = await providers.resolveModel('OPENDESIGN:gone', 'text');
+      assert.deepEqual([upper.provider.id, upper.model.id], ['north', 'north-chat']);
+    } else {
+      await assert.rejects(
+        providers.resolveModel('OPENDESIGN:gone', modality),
+        { name: 'ModelUnavailableError', modelId: 'OPENDESIGN:gone' },
+      );
+    }
+  }
+
+  const { project, canvas } = await store.createProject({ name: 'Account Prefixed Aliases' });
+  const deps = {
+    ...createDefaultMcpDeps({ projectsRoot: store.projectsRoot, configPath: providers.configPath }),
+    providers, executor, skipToolCallTracking: true,
+  };
+  const args = { projectId: project.id, canvasId: canvas.id };
+  const savedTwoProviders = await store.updateCanvas(project.id, canvas.id, {
+    nodes: [
+      ...modalities.map(({ id, modality, extra }) => ({
+        id: `lower-${id}`, type: modality, position: { x: 0, y: 0 },
+        data: { nodeType: modality, label: `Lower ${id}`, status: 'idle' as const, prompt: 'Ocean', model: 'opendesign:gone', ...extra },
+      })),
+      ...modalities.map(({ id, modality, extra }) => ({
+        id: `upper-${id}`, type: modality, position: { x: 0, y: 0 },
+        data: { nodeType: modality, label: `Upper ${id}`, status: 'idle' as const, prompt: 'Ocean', model: 'OPENDESIGN:gone', ...extra },
+      })),
+    ],
+  });
+  const twoProvidersRes = await callOpenTvMcpTool('opentv_validate_canvas', args, deps);
+  assert.equal(twoProvidersRes.isError, undefined);
+  const twoProvidersReport = twoProvidersRes.structuredContent as unknown as CanvasValidationReport;
+  assert.equal(twoProvidersReport.valid, true, JSON.stringify(twoProvidersReport.issues));
+  assert.deepEqual(
+    twoProvidersReport.warnings.map(w => [w.nodeId, w.code, w.modelId]),
+    [
+      ['lower-txt', 'model_not_found', 'opendesign:gone'],
+      ['lower-img', 'model_not_found', 'opendesign:gone'],
+      ['lower-vid', 'model_not_found', 'opendesign:gone'],
+      ['lower-aud', 'model_not_found', 'opendesign:gone'],
+      ['upper-img', 'model_not_found', 'OPENDESIGN:gone'],
+      ['upper-vid', 'model_not_found', 'OPENDESIGN:gone'],
+      ['upper-aud', 'model_not_found', 'OPENDESIGN:gone'],
+    ],
+  );
+  assert.equal((await store.getCanvas(project.id, canvas.id)).revision, savedTwoProviders.revision);
+
+  // With only one enabled compatible provider holding alias `opendesign:gone`:
+  // lowercase `opendesign:gone` still rejects and warns `model_not_found`, while uppercase `OPENDESIGN:gone`
+  // resolves to `north` and validates cleanly across all four modalities.
+  await providers.upsertProvider({ id: 'south', enabled: false });
+  for (const { modality } of modalities) {
+    await assert.rejects(
+      providers.resolveModel('opendesign:gone', modality),
+      { name: 'ModelUnavailableError', modelId: 'opendesign:gone' },
+    );
+    const upper = await providers.resolveModel('OPENDESIGN:gone', modality);
+    assert.equal(upper.provider.id, 'north');
+  }
+  const oneProviderRes = await callOpenTvMcpTool('opentv_validate_canvas', args, deps);
+  assert.equal(oneProviderRes.isError, undefined);
+  const oneProviderReport = oneProviderRes.structuredContent as unknown as CanvasValidationReport;
+  assert.equal(oneProviderReport.valid, true, JSON.stringify(oneProviderReport.issues));
+  assert.deepEqual(
+    oneProviderReport.warnings.map(w => [w.nodeId, w.code, w.modelId]),
+    [
+      ['lower-txt', 'model_not_found', 'opendesign:gone'],
+      ['lower-img', 'model_not_found', 'opendesign:gone'],
+      ['lower-vid', 'model_not_found', 'opendesign:gone'],
+      ['lower-aud', 'model_not_found', 'opendesign:gone'],
+    ],
+  );
+  assert.equal((await store.getCanvas(project.id, canvas.id)).revision, savedTwoProviders.revision);
+});
