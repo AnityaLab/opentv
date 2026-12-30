@@ -1797,7 +1797,7 @@ function createAppStore(
         if (accountR.status === 'fulfilled' && accountR.value.ok && accountAtStart === accountRequest) {
           const { accountStatus, billing } = accountR.value.data;
           // Only the initial lookup can assign an unscoped edit to a signed-in owner.
-          if (!get().accountStatus && (!get().bootstrapped || !accountStatus.signedIn)) get().startupHomePrompt.save?.(accountStatus);
+          if (!get().accountStatus && !get().bootstrapped && accountStatus.signedIn) get().startupHomePrompt.save?.(accountStatus);
           set({ accountStatus, startupHomePrompt: {}, ...(billingAtStart === billingVersion && { billing }) });
         }
         if (mountedBuild || host) return;
@@ -3634,8 +3634,6 @@ function createAppStore(
       return null;
     }
     const { accountStatus, billing } = result.data;
-    // A normal focus refresh can win the startup race or retry a failed lookup.
-    if (!get().accountStatus && !accountStatus.signedIn) get().startupHomePrompt.save?.(accountStatus);
     const changed = accountAccessChanged(get().accountStatus, accountStatus);
     if (opts?.fromOtherTab && (!accountStatus.loginPending || get().accountStatus?.loginId !== accountStatus.loginId)) stopLoginPoll?.();
     set(state => ({
@@ -4876,6 +4874,8 @@ function createAppStore(
     const before = previous.accountStatus;
     const next = state.accountStatus;
     if (!mountedBuild && !next && state.startupDraftScope && !previous.startupDraftScope) state.startupHomePrompt.save?.(state.startupDraftScope);
+    // Any first signed-out result takes the text. The same update may already have replaced the prompt.
+    if (!before && next && !next.signedIn) previous.startupHomePrompt.save?.(next);
     if (before !== next && (agentDraftScope(before) !== agentDraftScope(next) ||
         before?.accountScope !== next?.accountScope)) {
       accountLifetime.abort();

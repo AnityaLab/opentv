@@ -644,12 +644,18 @@ for (const outcome of ['fails', 'confirms the workspace', 'changes the workspace
 }
 
 const guest = { signedIn: false };
-for (const { event, key, during, result } of [
-  { event: 'login fails', key: 'opentv.loginChanged', result: { ...guest, loginCreateFailed: true } },
-  { event: 'login is cancelled', key: 'opentv.loginChanged', during: { ...guest, loginPending: true, loginId: 'peer' }, result: guest },
-  { event: 'logout ends signed out', key: 'opentv.accountChanged', result: guest },
+const waiting = { ...guest, connectorInstalled: true, loginPending: true, loginId: 'own' };
+const unavailable = { ...guest, connectorInstalled: false };
+for (const { event, key, during, result, clear } of [
+  { event: 'a peer login fails', key: 'opentv.loginChanged', result: { ...guest, loginCreateFailed: true } },
+  { event: 'a peer login is cancelled', key: 'opentv.loginChanged', during: { ...guest, loginPending: true, loginId: 'peer' }, result: guest },
+  { event: 'a peer logout ends signed out', key: 'opentv.accountChanged', result: guest },
+  { event: 'its own login fails', result: unavailable },
+  { event: 'its own login fails', result: unavailable, clear: true },
+  { event: 'its own login keeps waiting', result: waiting },
+  { event: 'its own login keeps waiting', result: waiting, clear: true },
 ]) {
-  test('Home keeps text typed before, during and after a peer ' + event, { timeout: 30000 }, async context => {
+  test(`Home keeps ${clear ? 'a clear' : 'all text typed'} while ${event}`, { timeout: 30000 }, async context => {
     const studio = await openStudio(context);
     if (!studio) return;
     const { page, url } = studio;
@@ -666,8 +672,8 @@ for (const { event, key, during, result } of [
       const { pathname, search } = new URL(request.url());
       const json = (body: unknown) => request.respond({ contentType: 'application/json', body: JSON.stringify(body) });
       if (pathname === '/api/projects' && request.method() === 'GET') return json({ projects: [] });
-      if (pathname === '/api/account/status') {
-        await (search ? refresh.promise : startup);
+      if (pathname === '/api/account/status' || pathname === '/api/account/login') {
+        await (search || request.method() === 'POST' ? refresh.promise : startup);
         return json({ account });
       }
       return request.continue();
@@ -676,11 +682,11 @@ for (const { event, key, during, result } of [
     await session.send('DOMStorage.enable');
     let changes = 0;
     const announce = (phase: string) => session.send('DOMStorage.setDOMStorageItem', {
-      storageId: { securityOrigin: new URL(url).origin, isLocalStorage: true }, key, value: `${phase}:peer:${++changes}`,
+      storageId: { securityOrigin: new URL(url).origin, isLocalStorage: true }, key: key!, value: `${phase}:peer:${++changes}`,
     });
     async function answer(status: object) {
       account = status;
-      const answered = page.waitForResponse(response => response.url().includes('/api/account/status?'));
+      const answered = page.waitForResponse(response => response.url().includes(key ? '/api/account/status?' : '/api/account/login'));
       refresh.resolve();
       await answered;
       await page.waitForSelector(home + '[data-draft-ready="true"]');
@@ -712,12 +718,18 @@ for (const { event, key, during, result } of [
       await answer(during);
       refresh = Promise.withResolvers<void>();
     }
-    await announce('updated');
-    if (key === 'opentv.accountChanged') await page.type(home, ' during');
+    if (key) await announce('updated');
+    else await page.click('[data-testid="sidebar-quick-signin-btn"]');
+    if (clear) {
+      await page.$eval(home, el => (el as HTMLTextAreaElement).select());
+      await page.focus(home);
+      await page.keyboard.press('Backspace');
+    } else if (key !== 'opentv.loginChanged') await page.type(home, ' during');
     await answer(result);
-    await page.type(home, ' after');
-    assert.equal(await value(), 'before during after');
-    assert.equal(await reopen(guest), 'before during after');
+    if (!clear) await page.type(home, ' after');
+    const kept = clear ? '' : 'before during after';
+    assert.equal(await value(), kept);
+    assert.equal(await reopen(guest), kept);
     assert.equal(await reopen(creator), 'workspace draft');
   });
 }
