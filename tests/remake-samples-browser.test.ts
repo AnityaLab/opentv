@@ -643,6 +643,85 @@ for (const outcome of ['fails', 'confirms the workspace', 'changes the workspace
   }
 }
 
+const guest = { signedIn: false };
+for (const { event, key, during, result } of [
+  { event: 'login fails', key: 'opentv.loginChanged', result: { ...guest, loginCreateFailed: true } },
+  { event: 'login is cancelled', key: 'opentv.loginChanged', during: { ...guest, loginPending: true, loginId: 'peer' }, result: guest },
+  { event: 'logout ends signed out', key: 'opentv.accountChanged', result: guest },
+]) {
+  test('Home keeps text typed before, during and after a peer ' + event, { timeout: 30000 }, async context => {
+    const studio = await openStudio(context);
+    if (!studio) return;
+    const { page, url } = studio;
+    const home = '[data-testid="home-composer-input"]';
+    const creator = { signedIn: true, userId: 'creator', workspaceId: 'A' };
+    let account: object = guest;
+    let startup = Promise.resolve();
+    let refresh = Promise.withResolvers<void>();
+    const peer = await page.browserContext().newPage();
+    await peer.goto(url + '/api/projects');
+    await page.bringToFront();
+    await page.setRequestInterception(true);
+    page.on('request', async request => {
+      const { pathname, search } = new URL(request.url());
+      const json = (body: unknown) => request.respond({ contentType: 'application/json', body: JSON.stringify(body) });
+      if (pathname === '/api/projects' && request.method() === 'GET') return json({ projects: [] });
+      if (pathname === '/api/account/status') {
+        await (search ? refresh.promise : startup);
+        return json({ account });
+      }
+      return request.continue();
+    });
+    const session = await peer.createCDPSession();
+    await session.send('DOMStorage.enable');
+    let changes = 0;
+    const announce = (phase: string) => session.send('DOMStorage.setDOMStorageItem', {
+      storageId: { securityOrigin: new URL(url).origin, isLocalStorage: true }, key, value: `${phase}:peer:${++changes}`,
+    });
+    async function answer(status: object) {
+      account = status;
+      const answered = page.waitForResponse(response => response.url().includes('/api/account/status?'));
+      refresh.resolve();
+      await answered;
+      await page.waitForSelector(home + '[data-draft-ready="true"]');
+    }
+    const value = () => page.$eval(home, el => (el as HTMLTextAreaElement).value);
+    async function reopen(identity: object) {
+      account = identity;
+      startup = Promise.resolve();
+      refresh.resolve();
+      await page.goto(url);
+      await page.waitForSelector(home + '[data-draft-ready="true"]');
+      return value();
+    }
+    await reopen(guest);
+    await page.type(home, 'old guest draft');
+    await reopen(creator);
+    await page.type(home, 'workspace draft');
+    startup = new Promise(() => {});
+    refresh = Promise.withResolvers<void>();
+    await page.goto(url, { waitUntil: 'domcontentloaded' });
+    await page.waitForSelector(home + '[data-draft-ready="false"]');
+    await page.type(home, 'before');
+    if (key === 'opentv.loginChanged') {
+      await announce('starting');
+      await page.type(home, ' during');
+    }
+    if (during) {
+      await announce('updated');
+      await answer(during);
+      refresh = Promise.withResolvers<void>();
+    }
+    await announce('updated');
+    if (key === 'opentv.accountChanged') await page.type(home, ' during');
+    await answer(result);
+    await page.type(home, ' after');
+    assert.equal(await value(), 'before during after');
+    assert.equal(await reopen(guest), 'before during after');
+    assert.equal(await reopen(creator), 'workspace draft');
+  });
+}
+
 for (const scenario of ['accepted', 'edited', 'failed', 'attachment signed out', 'attachment signed in']) {
   test('early CLI project creation with pending Home draft lookup, ' + scenario, { timeout: 30000 }, async context => {
     const studio = await openStudio(context);

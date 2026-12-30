@@ -52,8 +52,9 @@ export function startupHomePrompt(preferences: Preferences, startup: StartupHome
         catch { /* fail-open: Without a snapshot the draft counts as unchanged. */ }
       }
       startup.value = value;
-      if (startup.peerChange) return;
       startup.save = owner => {
+        // After an account change in another tab, only a signed-out result may take this text.
+        if (startup.peerChange && (typeof owner === 'string' ? owner !== 'local' : owner.signedIn)) return;
         // A later account response must not reassign an edit already bound to a local workspace.
         startup.save = undefined;
         const [scope, key] = typeof owner === 'string'

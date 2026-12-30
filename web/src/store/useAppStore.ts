@@ -1231,8 +1231,11 @@ function createAppStore(
   let pendingAccountChange: Promise<unknown> | undefined;
   // Until the peer account resolves, new keystrokes have no verified owner unless a workspace is confirmed.
   function beginPeerHomeChange() {
-    const { accountStatus, startupDraftScope } = store.getState();
-    if (!mountedBuild && !accountStatus && !startupDraftScope) store.setState({ startupHomePrompt: { peerChange: true } });
+    const { accountStatus, startupDraftScope, startupHomePrompt } = store.getState();
+    if (mountedBuild || accountStatus || startupDraftScope) return;
+    // Text already stored for an owner stays there. Other text waits in place for the result.
+    if (startupHomePrompt.resolved) store.setState({ startupHomePrompt: { peerChange: true } });
+    else startupHomePrompt.peerChange = true;
   }
 
   let changeSequence = 0;
@@ -3632,7 +3635,7 @@ function createAppStore(
     }
     const { accountStatus, billing } = result.data;
     // A normal focus refresh can win the startup race or retry a failed lookup.
-    if (!get().accountStatus && !opts?.fromOtherTab && !accountStatus.signedIn) get().startupHomePrompt.save?.(accountStatus);
+    if (!get().accountStatus && !accountStatus.signedIn) get().startupHomePrompt.save?.(accountStatus);
     const changed = accountAccessChanged(get().accountStatus, accountStatus);
     if (opts?.fromOtherTab && (!accountStatus.loginPending || get().accountStatus?.loginId !== accountStatus.loginId)) stopLoginPoll?.();
     set(state => ({
