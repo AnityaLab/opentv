@@ -1,3 +1,4 @@
+import { reviewRun } from '../server/workflows/run-review.ts';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { readFile, writeFile } from 'node:fs/promises';
@@ -219,4 +220,59 @@ test('disabled server has no retry endpoint or capability flag', async t => {
   assert.equal((await app.request(url + '/media-retry')).status, 404);
   assert.equal((await app.request(url + '/run-media', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).status, 404);
   assert.deepEqual(keys(), []);
+});
+
+for (const recover of [false, true]) {
+  test(`rewiring character instructions invalidates a ${recover ? 'recovered take' : 'partial batch'}`, async t => {
+    const f = await setup(t, 'image', 2);
+    const { store, args, state } = f;
+    const ids = [args[0], args[1]] as const;
+    const { node: script } = await store.addNode(...ids, { type: 'script', data: {
+      mode: 'manual', prompt: 'Portrait', storyIdea: 'Story',
+      scriptShots: [{ id: '1', index: 1, title: 'Arrival', durationSec: 5, scene: 'Station', visualPrompt: 'Train' }],
+    } });
+    await store.connectNodes(...ids, { source: script.id, target: args[2], targetHandle: 'prompt', sourceHandle: 'out_text' });
+    const { node: character } = await store.addNode(...ids, { type: 'text', data: { prompt: 'Hero in a red coat' } });
+    const review = async () => (await reviewRun(store, ...ids, { nodeIds: [args[2]] },
+      (await store.getCanvas(...ids)).revision!, [], () => true, f.studio.providers)).rows[0].state;
+    if (recover) state.onImageSubmitted = () => { state.imagePollUnauthorized = state.imageTasks === 2; };
+    else f.fault(1);
+    assert.ok(!(await f.submit()).ok);
+    f.clear();
+    state.imagePollUnauthorized = false;
+    const choice = await f.choose(recover ? 'recover' : 'fill');
+    if (recover) {
+      assert.equal((await f.submit(choice)).status, 200);
+      assert.equal(await review(), 'reuse');
+    } else assert.equal((await f.view())?.state, 'partial');
+    const keys = f.keys();
+    await store.connectNodes(...ids, { source: character.id, target: script.id, sourceHandle: 'out_text', targetHandle: 'prompt' });
+    if (recover) assert.equal(await review(), 'run');
+    else {
+      assert.equal((await f.view())?.state, 'changed');
+      assert.equal((await f.submit(choice)).status, 409);
+    }
+    assert.deepEqual(f.keys(), keys);
+  });
+}
+
+test('reordering character instructions invalidates a fill before dispatch', async t => {
+  const f = await setup(t, 'image', 2);
+  const { store, args } = f;
+  const ids = [args[0], args[1]] as const;
+  for (const prompt of ['Hero in red', 'Partner in blue']) {
+    const { node } = await store.addNode(...ids, { type: 'text', data: { prompt } });
+    await store.connectNodes(...ids, { source: node.id, target: args[2], sourceHandle: 'out_text', targetHandle: 'prompt' });
+  }
+  f.fault(1);
+  assert.ok(!(await f.submit()).ok);
+  f.clear();
+  assert.match(f.state.requests[0].body, /Hero in red.*Partner in blue/s);
+  const choice = await f.choose();
+  const keys = f.keys();
+  const canvas = await store.getCanvas(...ids);
+  await store.updateCanvas(...ids, { nodes: canvas.nodes.reverse() });
+  assert.equal((await f.view())?.state, 'changed');
+  assert.equal((await f.submit(choice)).status, 409);
+  assert.deepEqual(f.keys(), keys);
 });

@@ -13,19 +13,19 @@ import type { CanvasDocument, CanvasNode, CanvasNodeData, NodeType } from '../sh
 import { makeValidPng, VALID_MP4_BUFFER } from './fixtures/media.ts';
 
 type Link = readonly [source: string, target: string, targetHandle?: string];
-interface Setup { nodes: Record<string, [NodeType, Partial<CanvasNodeData>?]>; links?: Link[]; locked?: string[]; existing?: boolean; discovered?: boolean }
+interface Setup { slots?: number; nodes: Record<string, [NodeType, Partial<CanvasNodeData>?]>; links?: Link[]; locked?: string[]; existing?: boolean; discovered?: boolean }
 
-/** `clip` is a video model that accepts one image. Calls record exactly what each provider received. */
-async function setup(t: TestContext, { nodes, links = [], locked = [], existing, discovered }: Setup) {
+/** Calls record exactly what each provider received. */
+async function setup(t: TestContext, { slots = 1, nodes, links = [], locked = [], existing, discovered }: Setup) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'opentv-blocked-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const store = new ProjectStore(root);
   const { project, canvas } = await store.createProject({ name: 'Blocked branches' });
   const ids = [project.id, canvas.id] as const;
   const [clip] = compatibleCatalog({ providerId: 'studio', baseUrl: 'https://studio.invalid/v1' },
-    new Map([['clip', { modality: 'video', supportsReferenceImages: true, maxInputImages: discovered ? undefined : 1 }]]));
-  assert.equal(clip.compatible?.declared.maxInputImages, discovered ? undefined : 1);
-  assert.equal(clip.capabilities?.maxInputImages, 1);
+    new Map([['clip', { modality: 'video', supportsReferenceImages: true, maxInputImages: discovered ? undefined : slots }]]));
+  assert.equal(clip.compatible?.declared.maxInputImages, discovered ? undefined : slots);
+  assert.equal(clip.capabilities?.maxInputImages, slots);
 
   const old = new Map<string, string>();
   for (const [id, [type, data]] of Object.entries(nodes)) {
@@ -45,6 +45,8 @@ async function setup(t: TestContext, { nodes, links = [], locked = [], existing,
   const images: { id: string; refs: string[] }[] = [];
   const videos = new Map<string, string[]>();
   const nameOf = (prompt: string) => Object.keys(nodes).find(id => prompt.startsWith(id))!;
+  const cancel = new Set<string>();
+  const delayed = new Set<string>();
   const failing = new Set<string>();
   const providers: ProviderGatewayLike = {
     generateAudio: async () => { throw new Error('Unexpected audio'); },
@@ -60,6 +62,8 @@ async function setup(t: TestContext, { nodes, links = [], locked = [], existing,
     generateImage: async ({ prompt, imagePaths, consistencyImagePaths }) => {
       const id = nameOf(prompt);
       images.push({ id, refs: [...(imagePaths ?? []), ...(consistencyImagePaths ?? [])] });
+      if (cancel.has(id)) executor.cancelJob(executor.listJobs().find(job => job.nodeId === id)!.id);
+      if (delayed.has(id)) await new Promise(resolve => setTimeout(resolve, 50));
       if (failing.has(id)) throw new Error(id + ' failed');
       return { model: 'mock', outputs: [{ buffer: makeValidPng(images.length), mimeType: 'image/png' }] };
     },
@@ -84,7 +88,7 @@ async function setup(t: TestContext, { nodes, links = [], locked = [], existing,
     for (const file of sheet) assert.ok(reader.includes(file), 'missing a fresh character image');
     assert.ok(!reader.includes(old.get(id) ?? ''), 'used an outdated character image');
   };
-  return { executor, ids, run, count, images, videos, failing, assertFresh };
+  return { store, cancel, delayed, executor, ids, run, count, images, videos, failing, assertFresh };
 }
 
 const clipNode: [NodeType, Partial<CanvasNodeData>] = ['video', { model: 'clip', providerId: 'studio', mode: 'reference-to-video' }];
@@ -170,16 +174,15 @@ test('still collects an image that is already paid for', () => {
   assert.deepEqual(plan.unused.map(n => n.id), ['source']);
 });
 
-// Locked sheets reach videos without a wire, so these workflows keep the schedule they always had.
 const framed: [NodeType, Partial<CanvasNodeData>] = ['video', { model: 'clip', providerId: 'studio', mode: 'image-to-video' }];
 const oversized = { extra: image(2), clip: clipNode };
 for (const concurrency of [1, 2, 3]) {
-  test(`a workflow that generates a locked sheet skips nothing (concurrency ${concurrency})`, async t => {
+  test(`skips an oversized branch beside a failing sheet (concurrency ${concurrency})`, async t => {
     const s = await setup(t, { nodes: { sheet: image(4), frame: image(), shot: framed, scene: image(), ...oversized },
       links: [['frame', 'shot'], ['extra', 'clip']], locked: ['sheet'] });
     s.failing.add('sheet');
     const { data, outputs } = await s.run(concurrency);
-    assert.equal(s.count('extra'), 2);
+    assert.equal(s.count('extra'), 0);
     assert.equal(data('scene').status, 'completed');
     assert.deepEqual(s.videos.get('shot'), await outputs('frame'));
   });
@@ -197,4 +200,105 @@ test('a locked sheet that is not being generated does not stop unused images fro
   const s = await setup(t, { existing: true, nodes: { sheet: image(), other: image(), ...oversized }, links: [['extra', 'clip']], locked: ['sheet'] });
   await s.run(3, ['other', 'extra', 'clip']);
   assert.deepEqual(s.images.map(call => call.id), ['other']);
+});
+
+for (const concurrency of [1, 2, 3]) {
+  for (const existing of [true, false]) {
+    test(`readers wait for fresh sheets and omit failures (saved=${existing}, workers=${concurrency})`, async t => {
+      const s = await setup(t, { existing, nodes: {
+        first: image(), second: image(), scene: image(), shot: clipNode,
+      }, locked: ['first', 'second'] });
+      s.delayed.add(existing ? 'first' : 'second');
+      s.failing.add('first');
+      const { outputs } = await s.run(concurrency);
+      const fresh = await outputs('second');
+      assert.equal(fresh.length, 1);
+      assert.equal(s.images.length, 3);
+      assert.deepEqual(s.images.find(call => call.id === 'scene')?.refs, fresh);
+      assert.equal(s.videos.size, 1);
+      assert.deepEqual(s.videos.get('shot'), fresh);
+    });
+
+    test(`four wired character images exceed two slots (saved=${existing}, workers=${concurrency})`, async t => {
+      const s = await setup(t, { slots: 2, existing, nodes: { sheet: image(4), shot: clipNode },
+        links: [['sheet', 'shot', 'ref_image']], locked: ['sheet'] });
+      const { job } = await s.run(concurrency);
+      assert.match(job.error ?? '', /at most 2 input images/);
+      assert.equal(s.images.length, 0);
+      assert.equal(s.videos.size, 0);
+    });
+
+    test(`two wires fit after an optional portrait fails (saved=${existing}, workers=${concurrency})`, async t => {
+      const s = await setup(t, { slots: 2, existing, nodes: {
+        portrait: image(), left: image(), right: image(), shot: clipNode,
+      }, links: [['left', 'shot'], ['right', 'shot']], locked: ['portrait'] });
+      s.delayed.add('portrait');
+      s.failing.add('portrait');
+      const { outputs } = await s.run(concurrency);
+      assert.equal(s.images.length, 3);
+      assert.deepEqual(s.videos.get('shot')?.sort(), [...await outputs('left'), ...await outputs('right')].sort());
+    });
+
+    test(`saved frame still overflows after a slow sheet (saved=${existing}, workers=${concurrency})`, async t => {
+      const s = await setup(t, { existing, nodes: { portrait: image(), shot: framed }, locked: ['portrait'] });
+      const frame = await s.store.saveAssetBuffer(s.ids[0], { filename: 'frame.png', kind: 'image', buffer: makeValidPng(42) });
+      await s.store.updateNode(...s.ids, 'shot', { data: { inputAssets: [frame] } });
+      s.delayed.add('portrait');
+      const { job } = await s.run(concurrency);
+      assert.match(job.error ?? '', limit);
+      assert.equal(s.images.length, 1);
+      assert.equal(s.videos.size, 0);
+    });
+  }
+
+  test(`upstream failure omits a saved sheet but still blocks wires (workers=${concurrency})`, async t => {
+    const s = await setup(t, { existing: true, nodes: {
+      source: image(), portrait: image(), other: image(), shot: clipNode, wired: clipNode,
+    }, links: [['source', 'portrait'], ['portrait', 'wired']], locked: ['portrait', 'other'] });
+    s.failing.add('source');
+    const { outputs } = await s.run(concurrency);
+    assert.equal(s.count('portrait'), 0);
+    assert.equal(s.videos.size, 1);
+    assert.deepEqual(s.videos.get('shot'), await outputs('other'));
+  });
+
+  test(`inferred MiniMax reader keeps a shared sheet (workers=${concurrency})`, async t => {
+    const s = await setup(t, { nodes: {
+      portrait: image(2), clip: clipNode, shot: ['video', { model: 'local/minimax-h3-ref2va' }],
+    }, links: [['portrait', 'clip']], locked: ['portrait'] });
+    s.delayed.add('portrait');
+    const { outputs } = await s.run(concurrency);
+    assert.equal(s.images.length, 2);
+    assert.equal(s.videos.size, 1);
+    assert.deepEqual(s.videos.get('shot'), await outputs('portrait'));
+  });
+}
+
+test('an independent upscale does not keep an oversized sheet alive', async t => {
+  const s = await setup(t, { nodes: { sheet: image(4), clip: clipNode, zoom: image(1, { mode: 'upscale' }) },
+    links: [['sheet', 'clip']], locked: ['sheet'] });
+  const frame = await s.store.saveAssetBuffer(s.ids[0], { filename: 'frame.png', kind: 'image', buffer: makeValidPng(42) });
+  await s.store.updateNode(...s.ids, 'zoom', { data: { inputAssets: [frame] } });
+  await s.run();
+  assert.deepEqual(s.images, [{ id: 'zoom', refs: [await s.store.resolveAssetAbsolutePath(s.ids[0], frame.relativePath)] }]);
+  assert.equal(s.videos.size, 0);
+});
+
+test('cancelling one sheet blocks its wires and leaves optional readers running', async t => {
+  const s = await setup(t, { existing: true, nodes: {
+    first: image(), second: image(), shot: clipNode, wired: clipNode,
+  }, links: [['second', 'wired']], locked: ['first', 'second'] });
+  s.cancel.add('second');
+  const { outputs } = await s.run();
+  assert.equal(s.images.length, 2);
+  assert.equal(s.videos.size, 1);
+  assert.deepEqual(s.videos.get('shot'), await outputs('first'));
+});
+
+test('an inferred text-only shot does not need a blocked sheet', async t => {
+  const s = await setup(t, { nodes: { sheet: image(4), clip: clipNode, text: ['video'] },
+    links: [['sheet', 'clip']], locked: ['sheet'] });
+  await s.run();
+  assert.equal(s.images.length, 0);
+  assert.deepEqual(s.videos.get('text'), []);
 });

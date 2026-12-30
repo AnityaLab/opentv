@@ -1,5 +1,5 @@
-import { lockedReferenceImages } from '../../shared/canvas-inputs.ts';
-import { NodeValidationError } from '../../shared/node-validation.ts';
+import { lockedReferenceImages, workflowLevels } from '../../shared/canvas-inputs.ts';
+import { canvasMediaInputs, getOrderedIncomingEntries, isWorkflowSource, NodeValidationError, normalizeImageMode, resolveCanvasVideoMode } from '../../shared/node-validation.ts';
 import type { AssetRef, CanvasDocument, CanvasNode, StoryEntity } from '../../shared/types.ts';
 import { ImageLimitError } from '../providers/errors.ts';
 
@@ -57,19 +57,64 @@ export class BranchPreflight {
   }
 }
 
-/**
- * Work can be skipped only when wires are the only dependencies. Locked character images reach other nodes
- * without a wire, so what those nodes receive depends on timing, which skipping work would change.
- */
-export function canSkipWork(levels: CanvasNode[][], canvas: CanvasDocument, entities: readonly StoryEntity[] | undefined) {
-  const scheduled = new Set(levels.flat().map(node => node.id));
-  return levels.some(level => level.some(node => node.type === 'image')) &&
-    !lockedReferenceImages(canvas, entities).some(sheet => scheduled.has(sheet.id));
+function readsSheets(canvas: CanvasDocument, node: CanvasNode, scheduled: ReadonlySet<string>) {
+  if (node.type === 'image') return normalizeImageMode(node.data.mode, node.data.model) !== 'upscale';
+  if (node.type !== 'video') return false;
+  const direct = canvasMediaInputs(node, getOrderedIncomingEntries(canvas, node.id), scheduled);
+  const mode = resolveCanvasVideoMode(canvas, node, direct.imageEntries.length > 0);
+  return mode === 'image-to-video' || mode === 'reference-to-video' || mode === 'video-to-video';
+}
+
+// Preserve the topological order, including the order between sheets that read
+// one another. A reader before a sheet sees its saved version. A reader after
+// it waits for the new version, but a failed sheet isn't a failed wire.
+export function scheduleWorkflow(canvas: CanvasDocument, targetIds?: ReadonlySet<string>, entities?: readonly StoryEntity[]) {
+  const nodes = canvas.nodes.filter(n => (!targetIds || targetIds.has(n.id)) && !isWorkflowSource(canvas, n));
+  const levels = workflowLevels(canvas, nodes);
+  if (!levels) throw new Error('Workflow graph contains a cycle; please remove circular edges');
+  const scheduled = new Set(nodes.map(node => node.id));
+  const sheets = new Set(lockedReferenceImages(canvas, entities).map(n => n.id).filter(id => scheduled.has(id)));
+  const references = new Map<string, string[]>();
+  if (!sheets.size) return { levels, references };
+  const earlier = new Set<string>();
+  const ordered = levels.flatMap(level => {
+    const groups: CanvasNode[][] = [[]];
+    let readers = false;
+    for (const node of level) {
+      const reads = readsSheets(canvas, node, scheduled);
+      if (reads) {
+        const refs = lockedReferenceImages(canvas, entities, node.id).filter(n => earlier.has(n.id));
+        if (refs.length) references.set(node.id, refs.map(n => n.id));
+      }
+      if (sheets.has(node.id)) {
+        earlier.add(node.id);
+        if (readers) groups.push([]);
+        groups.at(-1)!.push(node);
+        groups.push([]);
+        readers = false;
+      } else if (reads) {
+        groups.at(-1)!.push(node);
+        readers = true;
+      } else {
+        groups[0].push(node);
+      }
+    }
+    return groups.filter(group => group.length);
+  });
+  return { levels: ordered, references };
+}
+
+// Prior takes stay on disk. Hide failed outputs from input validation,
+// provider requests and fingerprints for the duration of this read.
+export function withoutFailedSheets(canvas: CanvasDocument, unavailable?: ReadonlySet<string>) {
+  if (!unavailable?.size) return canvas;
+  return { ...canvas, nodes: canvas.nodes.map(n => unavailable.has(n.id)
+    ? { ...n, data: { ...n.data, outputAssets: undefined } } : n) };
 }
 
 /** Drops blocked videos and the work that only they would use. */
 export function withoutBlockedBranches(levels: CanvasNode[][], { edges }: Pick<CanvasDocument, 'edges'>,
-  blocked: ReadonlyMap<string, Error>, recovering: (node: CanvasNode) => unknown) {
+  blocked: ReadonlyMap<string, Error>, recovering: (node: CanvasNode) => unknown, references?: ReadonlyMap<string, string[]>) {
   const nodes = levels.flat();
   const scheduled = new Set(nodes.map(node => node.id));
   const consumed = new Set(edges.filter(edge => scheduled.has(edge.target)).map(edge => edge.source));
@@ -80,6 +125,7 @@ export function withoutBlockedBranches(levels: CanvasNode[][], { edges }: Pick<C
     const id = pending.pop()!;
     if (kept.has(id) || blocked.has(id) || !scheduled.has(id)) continue;
     kept.add(id);
+    for (const source of references?.get(id) ?? []) pending.push(source);
     for (const edge of edges) if (edge.target === id) pending.push(edge.source);
   }
   return {

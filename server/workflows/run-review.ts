@@ -2,7 +2,7 @@ import { transientExecutionKeys } from './node-status.ts';
 import { imageInputKey } from '../../shared/rejected-image.ts';
 import { isVideoEditOrder, workflowEditOrders } from '../../shared/video-order-inputs.ts';
 import { fluxVideo, type VideoUpscaleReview } from '../../shared/video-upscale.ts';
-import { referencePlan, withReferenceDependencies } from '../../shared/canvas-inputs.ts';
+import { referencePlan, upstreamTextParts, withReferenceDependencies } from '../../shared/canvas-inputs.ts';
 import { referenceProtocol, unsupportedReferenceOptions, type ReferenceReview } from '../../shared/video-references.ts';
 import type { ProviderService } from '../providers/store.ts';
 import type { UpscaleReview } from '../../shared/runway.ts';
@@ -59,6 +59,13 @@ export async function matchesOrderImages(store: ProjectStore, project: ProjectMe
   return !snapshot.digest || digest([...images].sort()) === snapshot.digest;
 }
 
+// Images use canvas order. Other nodes read wires in spatial order.
+export function executionEntries(canvas: CanvasDocument, node: CanvasNode) {
+  if (node.type !== 'image') return getOrderedIncomingEntries(canvas, node.id);
+  const edges = canvas.edges.filter(edge => edge.target === node.id);
+  return canvas.nodes.flatMap(source => edges.filter(edge => edge.source === source.id).map(edge => ({ edge, source })));
+}
+
 // Exclude execution state and the available versions. Editing the request, its incoming
 // connections or the selected upstream take must invalidate the previous result.
 export async function captureRunInputs(store: ProjectStore, project: ProjectMetadata, canvas: CanvasDocument, node: CanvasNode,
@@ -70,6 +77,12 @@ export async function captureRunInputs(store: ProjectStore, project: ProjectMeta
     const source = canvas.nodes.find(n => n.id === edge.source);
     return [edge, source?.data.activeTakeIndex, source?.data.outputText, source?.data.outputAssets, source?.data.prompt];
   });
+  // Direct fields already capture a single prompt. Multiple prompts depend
+  // on execution order, and a manual storyboard can forward another node's text.
+  const entries = executionEntries(canvas, node);
+  const text = upstreamTextParts(entries, plannedUpstreamNodeIds, node.type, canvas);
+  if (text.length > 1 || entries.some(({ source }) => node.type === 'image' && source.type === 'script' &&
+      source.data.storyIdea !== undefined)) incoming.push(text);
   canvas = await localizeTemplateInputs(store, project, canvas, node, plannedUpstreamNodeIds, canAccessProject, undefined, model);
   const files: string[] = [];
   const images = new Set<string>();

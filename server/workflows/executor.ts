@@ -7,7 +7,7 @@ import { classifyNodeStatusPatch, finishUnstartedJob, retainOrderState, settledI
 import { inputImageMessage, inputImageCode } from '../../shared/content-policy.ts';
 import { imageInputSnapshot, sameImageInputs } from '../../shared/rejected-image.ts';
 import type { ReferenceReview } from '../../shared/video-references.ts';
-import { workflowLevels, referencePlan, withReferenceDependencies } from '../../shared/canvas-inputs.ts';
+import { referencePlan, withReferenceDependencies } from '../../shared/canvas-inputs.ts';
 import { usesRunway } from '../../shared/runway.ts';
 import { imageAspectRatio } from '../../shared/image-ratios.ts';
 import { imageOrigin, plannedInputPaths, resolveEditInputs, type ImageEditInputs } from './image-inputs.ts';
@@ -19,7 +19,7 @@ import { localizeTemplateInputs } from './template-inputs.ts';
 import { isOpenDesignVideoTake } from '../../shared/video-take.ts';
 import { BRAND } from '../../shared/brand.ts';
 import { resolveInputAsset, unresolvedInputReason, type ProjectAccess } from '../projects/source-access.ts';
-import { captureRunInputs, fingerprint as reviewFingerprint, prepareTakeHistory } from './run-review.ts';
+import { captureRunInputs, executionEntries, fingerprint as reviewFingerprint, prepareTakeHistory } from './run-review.ts';
 import type { RunChoice } from '../../shared/run-review.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -35,7 +35,7 @@ import { clearFailedVideoReceipt, finishInterruptedBatch } from './receipt-prote
 import { MediaNodeBusyError, MissingProviderCredentialsError, pendingVideoStopsQueue, VideoPendingError } from '../providers/errors.ts';
 import { videoConfirmation, deliveryOrder, editReplacement, isVideoEditOrder, outstandingVideoOrder, recoveringJobId, restoreOnlyVideoOrder, videoOrderInputKey, videoOrderInputsChanged } from './video-orders.ts';
 import { consumedMediaItems } from './consumed-media.ts';
-import { BranchPreflight, canSkipWork, withoutBlockedBranches } from './blocked-branches.ts';
+import { BranchPreflight, scheduleWorkflow, withoutBlockedBranches, withoutFailedSheets } from './blocked-branches.ts';
 import { bindExecutionProvider, requireUpscaleReview, validateBindings, validateInputMedia, type GenerationGateway, type NodeModelValidationContext } from './execution-provider.ts';
 export type { GeneratedMediaOutput, NodeModelValidationContext } from './execution-provider.ts';
 import { atlasUpscalerId } from '../../shared/atlas-upscaler.ts';
@@ -51,7 +51,6 @@ import {
   canvasMediaInputs, connectedImageAssets, getOrderedIncomingEntries,
   explicitFrameIssue,
   formatWorkflowValidationIssue,
-  isWorkflowSource,
   referenceRoleConflict, lipsyncInputConflict,
   NodeValidationError,
   normalizeAudioMode,
@@ -119,6 +118,7 @@ export interface RunNodeOptions extends ExecutionOptions {
   canAccessProject?: ProjectAccess;
   expectedVideoSpecs?: ExpectedVideoSpecs;
   workflowJobId?: string;
+  unavailableSheets?: ReadonlySet<string>;
   preRegistered?: boolean;
   imageReservations?: import('./image-batches.ts').ImageReservations;
   queueTicket?: number;
@@ -987,6 +987,7 @@ export class WorkflowExecutor {
     node: CanvasNode,
     plannedUpstreamNodeIds?: ReadonlySet<string>,
     canAccessProject?: ProjectAccess,
+    branch?: BranchPreflight,
   ): Promise<{
     promptSnippets: string[];
     refImagePaths: string[];
@@ -1070,7 +1071,8 @@ export class WorkflowExecutor {
         if (entity.refNodeId) {
           const refNode = canvasNodesById.get(entity.refNodeId);
           if (refNode?.type === 'image' && plannedUpstreamNodeIds?.has(refNode.id)) {
-            refImagePaths.push(...plannedInputPaths(node, refNode));
+            // Branch pruning can rely only on wired inputs, counted separately.
+            if (!branch) refImagePaths.push(...plannedInputPaths(node, refNode));
             continue;
           }
           for (const out of refNode?.data.outputAssets ?? []) {
@@ -1130,18 +1132,7 @@ export class WorkflowExecutor {
     const projectId = project.id;
     canvas = await localizeTemplateInputs(this.store, project, canvas, node, plannedUpstreamNodeIds, canAccessProject, signal, model);
     const byId = new Map(canvas.nodes.map((n) => [n.id, n]));
-    const incomingEntries = canvas.edges
-      .filter((e) => e.target === node.id)
-      .map((edge) => ({ edge, source: byId.get(edge.source) }))
-      .filter((entry): entry is { edge: CanvasEdge; source: CanvasNode } => Boolean(entry.source))
-      .sort((a, b) => {
-        if (node.type === 'image') return canvas.nodes.indexOf(a.source) - canvas.nodes.indexOf(b.source);
-        const dy = a.source.position.y - b.source.position.y;
-        if (Math.abs(dy) > 20) return dy;
-        const dx = a.source.position.x - b.source.position.x;
-        if (dx !== 0) return dx;
-        return a.edge.id.localeCompare(b.edge.id);
-      });
+    const incomingEntries = executionEntries(canvas, node);
 
     const promptParts = upstreamTextParts(incomingEntries, plannedUpstreamNodeIds, node.type, canvas);
     const connectedShots: ScriptShot[] = [];
@@ -1497,7 +1488,7 @@ export class WorkflowExecutor {
         : rawAudioTracks;
     const audioTracks = [...alignedAudioTracks, ...plannedAudioTracks];
 
-    const consistency = await this.resolveConsistencyContext(project, canvas, node, plannedUpstreamNodeIds, canAccessProject);
+    const consistency = await this.resolveConsistencyContext(project, canvas, node, plannedUpstreamNodeIds, canAccessProject, branch);
     for (const [abs, meta] of consistency.pathMeta) {
       if (!pathMeta.has(abs)) pathMeta.set(abs, meta);
     }
@@ -1861,6 +1852,7 @@ export class WorkflowExecutor {
     if (options.authorizedNodeIds && !options.authorizedNodeIds.includes(nodeId)) {
       throw new NodeValidationError(`Node is outside the authorized scope: ${nodeId}`);
     }
+    canvas = withoutFailedSheets(canvas, options.unavailableSheets);
     const targetNode = canvas.nodes.find((n) => n.id === nodeId);
     if (!targetNode) {
       throw new Error(`Node not found: ${nodeId}`);
@@ -2532,7 +2524,7 @@ export class WorkflowExecutor {
             : combinedPrompt ||
               'smooth cinematic camera movement, natural atmospheric motion';
 
-        const inputKey = videoOrderInputKey(project, canvas, requestedNode, Boolean(editModel));
+        const inputKey = videoOrderInputKey(project, withoutFailedSheets(canvas, options.unavailableSheets), requestedNode, Boolean(editModel));
         const batchCount = supersededOrder ? 1 : Math.max(1, Math.min(4, Math.round(effectiveNode.data.batchCount ?? 1)));
         const fill = verified?.fill;
         const batch = media?.videoBatchRun(
@@ -3550,16 +3542,6 @@ export class WorkflowExecutor {
     return result.canvas;
   }
 
-  private computeTopologicalLevels(
-    canvas: CanvasDocument,
-    targetIds?: Set<string>,
-  ): CanvasNode[][] {
-    const nodes = canvas.nodes.filter(n => (!targetIds || targetIds.has(n.id)) && !isWorkflowSource(canvas, n));
-    const levels = workflowLevels(canvas, nodes);
-    if (!levels) throw new Error('Workflow graph contains a cycle; please remove circular edges');
-    return levels;
-  }
-
   async runWorkflow(
     projectId: string,
     canvasId?: string,
@@ -3656,7 +3638,8 @@ export class WorkflowExecutor {
     const scheduled = isAdaptation && !guarded && project.adaptationMeta && this.providers.reviewVideo
       ? shootingSchedule(initialCanvas, targetIds) : initialCanvas;
     const dependencies = withReferenceDependencies(scheduled, project.entities);
-    let levels = this.computeTopologicalLevels(dependencies, targetIds);
+    const plan = scheduleWorkflow(dependencies, targetIds, project.entities);
+    let levels = plan.levels;
     if (options.referenceReviews?.size) {
       const planned = new Set(levels.flat().map(n => n.id));
       for (const node of levels.flat()) {
@@ -3688,15 +3671,13 @@ export class WorkflowExecutor {
     const editSources = new Map<string, Blob>();
     const validationContexts = new Map<string, NodeModelValidationContext>();
     const blocked = new Map<string, Error>();
-    const skipsWork = !stopOnError && canSkipWork(levels, scheduled, project.entities);
+    const skipsWork = !stopOnError && levels.some(level => level.some(node => node.type === 'image'));
     if (totalNodes > 0) {
       try {
         const planned = new Set<string>();
         const validatedNodes: CanvasNode[] = [];
-        const batches = levels.flatMap((level) => Array.from({ length: Math.ceil(level.length / concurrency) },
-          (_, index) => level.slice(index * concurrency, (index + 1) * concurrency)));
-        for (const batch of batches) {
-          for (const original of batch) {
+        for (const level of levels) {
+          for (const original of level) {
             const requested = applyNodeOverrides(original, { ...options.reviewedOverrides?.get(original.id) });
             if (!stopOnError && requested.type !== 'video') {
               if (images && requested.type === 'image') {
@@ -3751,7 +3732,7 @@ export class WorkflowExecutor {
               throw error;
             }
           }
-          for (const node of batch) planned.add(node.id);
+          for (const node of level) planned.add(node.id);
         }
         if (validatedNodes.length) await validateBindings(this.providers, validatedNodes, options.signal, validationContexts, editSources, true);
       } catch (error) {
@@ -3774,7 +3755,7 @@ export class WorkflowExecutor {
     }
 
     let unused: CanvasNode[] = [];
-    if (blocked.size) ({ levels, unused } = withoutBlockedBranches(levels, scheduled, blocked, recovering));
+    if (blocked.size) ({ levels, unused } = withoutBlockedBranches(levels, scheduled, blocked, recovering, plan.references));
 
     if (options.jobId && this.cancelledJobs.has(options.jobId)) throw new Error('Job cancelled');
     const jobId = runId;
@@ -4090,6 +4071,7 @@ export class WorkflowExecutor {
               initialCanvas.id,
               node.id,
               {
+                unavailableSheets: new Set(plan.references.get(node.id)?.filter(id => unavailable.has(id))),
                 guarded, editSources, locale: options.locale, ...(imageReservations && { imageReservations }),
                 canAccessProject: options.canAccessProject,
                 referenceReviews: options.referenceReviews,
