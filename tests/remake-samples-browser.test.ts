@@ -419,6 +419,136 @@ test('Home preserves the peer workspace draft when typing during a project list 
   assert.equal(await value(), 'B-original');
 });
 
+for (const [signedIn, edit] of [[false, 'edit'], [false, 'clear'], [true, 'edit'], [true, 'clear']] as const) {
+  test(`a late ${signedIn ? 'signed-in' : 'signed-out'} Home ${edit} keeps the draft another tab saved`, { timeout: 60000 }, async context => {
+    const studio = await openStudio(context);
+    if (!studio) return;
+    const { page, url } = studio;
+    const home = '[data-testid="home-composer-input"]';
+    const account = signedIn ? { signedIn, userId: 'creator', workspaceId: 'A' } : { signedIn };
+    const peer = await page.browserContext().newPage();
+    await peer.setCacheEnabled(false);
+    let lookup = Promise.resolve();
+    for (const tab of [page, peer]) {
+      await tab.setRequestInterception(true);
+      tab.on('request', async request => {
+        const { pathname } = new URL(request.url());
+        const json = (body: unknown) => request.respond({ contentType: 'application/json', body: JSON.stringify(body) });
+        if (pathname === '/api/projects' && request.method() === 'GET') return json({ projects: [] });
+        if (pathname === '/api/account/status') {
+          if (tab === page) await lookup;
+          return json({ account });
+        }
+        return request.continue();
+      });
+    }
+    const value = (tab = page) => tab.$eval(home, el => (el as HTMLTextAreaElement).value);
+    // The peer stays in the background, so the late tab never refreshes its account on focus.
+    const replace = (tab: typeof page, text: string) => tab.$eval(home, (el, next) => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(el, next);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    }, text);
+    await peer.goto(url);
+    await peer.waitForSelector(home + '[data-draft-ready="true"]');
+    await page.bringToFront();
+    // Every round starts from 'previous'. Saving it again means the peer changed nothing.
+    for (const [saved, late, expected] of edit === 'clear' ? [
+      ['newer', '', 'newer'],
+      ['previous', '', ''],
+    ] : [
+      ['newer', 'late', 'newer\n\nlate'],
+      ['', 'late', 'late'],
+      ['same', 'same', 'same'],
+      ['previous', 'late', 'late'],
+    ]) {
+      await replace(peer, 'previous');
+      const gate = Promise.withResolvers<void>();
+      lookup = gate.promise;
+      await page.goto(url, { waitUntil: 'domcontentloaded' });
+      await page.waitForSelector(home + '[data-draft-ready="false"]');
+      await page.type(home, 'typed');
+      await replace(page, late);
+      await replace(peer, saved);
+      gate.resolve();
+      await page.waitForSelector(home + '[data-draft-ready="true"]');
+      assert.equal(await value(), expected);
+      await page.reload();
+      await page.waitForSelector(home + '[data-draft-ready="true"]');
+      assert.equal(await value(), expected, 'after reopening');
+    }
+  });
+}
+
+for (const outcome of ['fails', 'confirms the workspace', 'changes the workspace']) {
+  test('Home keeps typing in its confirmed workspace when a peer refresh ' + outcome, { timeout: 30000 }, async context => {
+    const studio = await openStudio(context);
+    if (!studio) return;
+    const { page, url } = studio;
+    const home = '[data-testid="home-composer-input"]';
+    const original = { signedIn: true, userId: 'creator', workspaceId: 'A' };
+    const other = { ...original, workspaceId: 'B' };
+    let account = other;
+    let pending = false;
+    const startup = Promise.withResolvers<void>();
+    const refreshing = Promise.withResolvers<void>();
+    const refresh = Promise.withResolvers<void>();
+    const peer = await page.browserContext().newPage();
+    await peer.goto(url + '/api/projects');
+    await page.bringToFront();
+    await page.setRequestInterception(true);
+    page.on('request', async request => {
+      const { pathname, search } = new URL(request.url());
+      const json = (body: unknown) => request.respond({ contentType: 'application/json', body: JSON.stringify(body) });
+      if (pathname === '/api/projects' && request.method() === 'GET') {
+        return json({ projects: [], draftScope: JSON.stringify([account.userId, account.workspaceId]) });
+      }
+      if (pathname === '/api/account/status') {
+        if (pending && !search) await startup.promise;
+        else if (pending) {
+          refreshing.resolve();
+          await refresh.promise;
+          if (outcome === 'fails') return request.respond(failedResponse);
+          return json({ account: outcome === 'changes the workspace' ? other : original });
+        }
+        return json({ account });
+      }
+      return request.continue();
+    });
+    const value = () => page.$eval(home, el => (el as HTMLTextAreaElement).value);
+    async function reopen(identity: typeof original) {
+      account = identity;
+      pending = false;
+      await page.goto(url);
+      await page.waitForSelector(home + '[data-draft-ready="true"]');
+      return value();
+    }
+    await reopen(other);
+    await page.type(home, 'other draft');
+    account = original;
+    pending = true;
+    await page.goto(url, { waitUntil: 'domcontentloaded' });
+    await page.waitForSelector(home + '[data-draft-ready="true"]');
+    await page.type(home, 'early');
+    const session = await peer.createCDPSession();
+    await session.send('DOMStorage.enable');
+    await session.send('DOMStorage.setDOMStorageItem', {
+      storageId: { securityOrigin: new URL(url).origin, isLocalStorage: true },
+      key: 'opentv.accountChanged', value: 'updated:1',
+    });
+    await refreshing.promise;
+    await page.type(home, ' tail');
+    assert.equal(await value(), 'early tail');
+    const answered = page.waitForResponse(response => response.url().includes('/api/account/status?'));
+    refresh.resolve();
+    await answered;
+    const visible = outcome === 'changes the workspace' ? 'other draft' : 'early tail';
+    await context.waitFor(async () => assert.equal(await value(), visible));
+    startup.resolve();
+    assert.equal(await reopen(original), 'early tail');
+    assert.equal(await reopen(other), 'other draft');
+  });
+}
+
 for (const scenario of ['accepted', 'edited', 'failed', 'attachment signed out', 'attachment signed in']) {
   test('early CLI project creation with pending Home draft lookup, ' + scenario, { timeout: 30000 }, async context => {
     const studio = await openStudio(context);

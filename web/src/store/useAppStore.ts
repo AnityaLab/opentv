@@ -1232,9 +1232,10 @@ function createAppStore(
 
   const { hasUnsavedChanges } = canvasSaves;
   let pendingAccountChange: Promise<unknown> | undefined;
-  // Until the peer account resolves, even new keystrokes have no verified owner.
+  // Until the peer account resolves, new keystrokes have no verified owner unless a workspace is confirmed.
   function beginPeerHomeChange() {
-    if (!mountedBuild && !store.getState().accountStatus) store.setState({ startupHomePrompt: { peerChange: true } });
+    const { accountStatus, startupDraftScope } = store.getState();
+    if (!mountedBuild && !accountStatus && !startupDraftScope) store.setState({ startupHomePrompt: { peerChange: true } });
   }
 
   let changeSequence = 0;

@@ -10,6 +10,7 @@ const pending = new WeakMap<Preferences, Map<string, string>>();
 export interface StartupHomePrompt {
   peerChange?: boolean;
   value?: string;
+  saved?: (key: string) => string | null;
   save?: (owner: AccountStatus | string) => void;
   resolved?: ReturnType<typeof homePrompt>;
 }
@@ -46,18 +47,35 @@ export function startupHomePrompt(preferences: Preferences, startup: StartupHome
     read: () => startup.resolved?.read() ?? startup.value ?? '',
     write(value: string) {
       if (startup.resolved) return startup.resolved.write(value);
+      if (startup.value === undefined) {
+        try { startup.saved = preferences.snapshotDrafts?.(); }
+        catch { /* fail-open: Without a snapshot the draft counts as unchanged. */ }
+      }
       startup.value = value;
       if (startup.peerChange) return;
       startup.save = owner => {
         // A later account response must not reassign an edit already bound to a local workspace.
         startup.save = undefined;
-        startup.resolved = typeof owner === 'string'
-          ? homePrompt(preferences, owner, owner === 'local' ? 'homeDraft' : 'homeDraft.' + owner)
-          : homePrompt(preferences, agentDraftScope(owner), homeDraftKey(owner));
-        startup.resolved.write(value);
+        const [scope, key] = typeof owner === 'string'
+          ? [owner, owner === 'local' ? 'homeDraft' : 'homeDraft.' + owner]
+          : [agentDraftScope(owner), homeDraftKey(owner)];
+        startup.resolved = homePrompt(preferences, scope, key);
+        startup.resolved.write(withNewerDraft(preferences, startup, value, key));
       };
     },
   };
+}
+
+// Another tab may have saved a draft since this one was first edited. Keep both.
+function withNewerDraft(preferences: Preferences, { saved }: StartupHomePrompt, value: string, key?: string) {
+  if (!saved || !key) return value;
+  try {
+    const current = preferences.get(key) ?? '';
+    if (current === (saved(key) ?? '')) return value;
+    return [...new Set([current, value])].filter(Boolean).join('\n\n');
+  } catch { // fail-open: An unreadable draft counts as unchanged.
+    return value;
+  }
 }
 
 export function homePrompt(preferences: Preferences, scope: string, key?: string) {
