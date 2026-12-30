@@ -197,9 +197,10 @@ function compatiblePrefixForModel(
   modality: ModelModality,
   models: readonly ModelDescriptor[],
   providers?: readonly ProviderConfig[],
+  pinnedCompatible = false,
 ): string | undefined {
   if (!trimmedModelId.includes('/')) return undefined;
-  if (findCuratedModel(trimmedModelId)?.modality === modality) return undefined;
+  if (!pinnedCompatible && findCuratedModel(trimmedModelId)?.modality === modality) return undefined;
   if (BUILTIN_MODEL_PREFIX_RE.test(trimmedModelId)) return undefined;
   const channel = trimmedModelId.split('/', 1)[0];
   return channel && isCompatibleProviderId(channel, models, providers) ? channel : undefined;
@@ -226,8 +227,8 @@ function matchCatalogModel(
   const literal = exact(trimmed);
   if (literal) return literal;
 
-  const prefix = compatiblePrefixForModel(trimmed, modality, models, providers);
   const pinnedCompatible = Boolean(providerId && isCompatibleProviderId(providerId, models, providers));
+  const prefix = compatiblePrefixForModel(trimmed, modality, models, providers, pinnedCompatible);
   if (modality !== 'text' && (prefix || pinnedCompatible)) {
     // Explicit compatible routes use the provider's own IDs and aliases, even for preset names.
     return matchMedia(models, modality, { model: trimmed, providerId, prefix }).entry;
@@ -249,8 +250,7 @@ function matchCatalogModel(
       return matchMedia(byModality, modality, { model: lookup, providerId }).entry;
     }
     const lower = lookup.toLowerCase();
-    const aliasMatches = byModality.filter(m => m.aliases?.some(alias => alias.toLowerCase() === lower));
-    return aliasMatches.find(isModelAvailable) ?? aliasMatches[0];
+    return byModality.find(m => m.aliases?.some(alias => alias.toLowerCase() === lower));
   }
 
   // A compatible provider prefix must not fall through to fuzzy OpenDesign slug matching.
@@ -258,12 +258,17 @@ function matchCatalogModel(
 
   const account = byModality.filter(m => m.providerKind === 'opendesign-account');
   if (!account.length) return undefined;
-  const directAccount = account.filter(m => m.id === `opendesign:${trimmed}`);
+  const lowerTrimmed = trimmed.toLowerCase();
+  const directTarget = lowerTrimmed.startsWith('opendesign:') ? lowerTrimmed : `opendesign:${lowerTrimmed}`;
+  const directAccount = account.filter(m => m.id.toLowerCase() === directTarget);
   if (directAccount.length) {
     return directAccount.find(isModelAvailable) ?? directAccount[0];
   }
+  const legacyAccountAlias = modality === 'audio' && lowerTrimmed === 'elevenlabs/v3/text-to-speech';
+  if (!isCuratedForModality && !legacyAccountAlias) return undefined;
   const availableAccount = matchOpenDesignModel(trimmed, resolved, modality, account);
   if (availableAccount) return availableAccount;
+  if (!isCuratedForModality) return undefined;
   const unavailableAccount = account.filter(m => !isModelAvailable(m));
   if (!unavailableAccount.length) return undefined;
   const disabledAccount = matchOpenDesignModel(
