@@ -35,13 +35,13 @@ import { clearFailedVideoReceipt, finishInterruptedBatch } from './receipt-prote
 import { MediaNodeBusyError, MissingProviderCredentialsError, pendingVideoStopsQueue, VideoPendingError } from '../providers/errors.ts';
 import { videoConfirmation, deliveryOrder, editReplacement, isVideoEditOrder, outstandingVideoOrder, recoveringJobId, restoreOnlyVideoOrder, videoOrderInputKey, videoOrderInputsChanged } from './video-orders.ts';
 import { consumedMediaItems } from './consumed-media.ts';
-import { BranchPreflight, scheduleWorkflow, withoutBlockedBranches, withoutFailedSheets } from './blocked-branches.ts';
+import { BranchPreflight, withoutBlockedBranches, withoutFailedSheets } from './blocked-branches.ts';
 import { bindExecutionProvider, requireUpscaleReview, validateBindings, validateInputMedia, type GenerationGateway, type NodeModelValidationContext } from './execution-provider.ts';
 export type { GeneratedMediaOutput, NodeModelValidationContext } from './execution-provider.ts';
 import { atlasUpscalerId } from '../../shared/atlas-upscaler.ts';
 import { getDefaultNodeDimensions, markDownstreamStale } from '../../shared/canvas-graph.ts';
 import { canonicalizeVideoMode } from '../../shared/model-capabilities.ts';
-import { getAllSelectedPresetIds, hasDelimitedPresetSnippet } from '../../shared/node-presets.ts';
+import { composePrompt } from './run-prompt.ts';
 import { computeEstimatedCostUsd } from '../../shared/model-presets.ts';
 import { applyImageScenarioToPrompt } from '../../shared/image-scenarios.ts';
 import { consistencyCharacterAmbiguityIssue, entitiesForId } from '../../shared/entity-references.ts';
@@ -50,7 +50,7 @@ import {
   audioGenerationPrompt,
   canvasMediaInputs, connectedImageAssets, getOrderedIncomingEntries,
   explicitFrameIssue,
-  formatWorkflowValidationIssue,
+  formatWorkflowValidationIssue, isWorkflowSource, scheduleWorkflow,
   referenceRoleConflict, lipsyncInputConflict,
   NodeValidationError,
   normalizeAudioMode,
@@ -67,7 +67,6 @@ import type {
   CanvasEdge,
   CanvasNode,
   CanvasNodeData,
-  MaterialPreset,
   NodeStatus,
   NodeTake,
   ProjectMetadata,
@@ -971,16 +970,6 @@ export class WorkflowExecutor {
     return { canvas: updatedCanvas, staleIds };
   }
 
-  private async resolvePresetSnippets(node: CanvasNode): Promise<string[]> {
-    const ids = getAllSelectedPresetIds(node.data.presets);
-    if (ids.length === 0) return [];
-    const materials = await this.store.listMaterials();
-    const byId = new Map<string, MaterialPreset>(materials.map((m) => [m.id, m]));
-    return ids
-      .map((id) => byId.get(id)?.promptSnippet)
-      .filter((s): s is string => Boolean(s));
-  }
-
   private async resolveConsistencyContext(
     project: ProjectMetadata,
     canvas: CanvasDocument,
@@ -989,7 +978,6 @@ export class WorkflowExecutor {
     canAccessProject?: ProjectAccess,
     branch?: BranchPreflight,
   ): Promise<{
-    promptSnippets: string[];
     refImagePaths: string[];
     pathMeta: Map<string, { label: string; relativePath: string }>;
     missingRef?: boolean;
@@ -998,10 +986,9 @@ export class WorkflowExecutor {
     const lock = canvas.consistencyLock;
     const pathMeta = new Map<string, { label: string; relativePath: string }>();
     if (!lock?.locked || (node.type !== 'image' && node.type !== 'video')) {
-      return { promptSnippets: [], refImagePaths: [], pathMeta, missingMediaItems: [] };
+      return { refImagePaths: [], pathMeta, missingMediaItems: [] };
     }
 
-    const promptSnippets: string[] = [];
     const refImagePaths: string[] = [];
     const missingMediaItems: MediaInputCheckItem[] = [];
     let missingRef = false;
@@ -1040,28 +1027,12 @@ export class WorkflowExecutor {
       }
     };
 
-    const materials = await this.store.listMaterials();
-    const materialById = new Map<string, MaterialPreset>(
-      materials.map((m) => [m.id, m]),
-    );
-
-    if (lock.stylePrompt?.trim()) {
-      promptSnippets.push(lock.stylePrompt.trim());
-    }
-    if (lock.styleId && materialById.get(lock.styleId)?.promptSnippet) {
-      promptSnippets.push(materialById.get(lock.styleId)!.promptSnippet);
-    }
-    if (lock.paletteId && materialById.get(lock.paletteId)?.promptSnippet) {
-      promptSnippets.push(materialById.get(lock.paletteId)!.promptSnippet);
-    }
-
     const canvasNodesById = new Map(canvas.nodes.map((n) => [n.id, n]));
 
     const framesOnly = node.type === 'video' && resolveCanvasVideoMode(canvas, node, true) === 'first-last-frame';
     for (const charId of lock.characterIds ?? []) {
       const matches = entitiesForId(project.entities, charId, canvas.id, node.id);
       for (const { entity } of matches) {
-        if (entity.visualPrompt?.trim()) promptSnippets.push(`${entity.name}: ${entity.visualPrompt.trim()}`);
         if (framesOnly) continue;
         const ref = entity.refAssetPath;
         if (ref != null && typeof ref !== 'string') {
@@ -1080,13 +1051,9 @@ export class WorkflowExecutor {
           }
         }
       }
-      if (matches.length === 0) {
-        const mat = materialById.get(charId);
-        if (mat?.promptSnippet) promptSnippets.push(mat.promptSnippet);
-      }
     }
 
-    return { promptSnippets, refImagePaths, pathMeta, missingRef, missingMediaItems };
+    return { refImagePaths, pathMeta, missingRef, missingMediaItems };
   }
 
   private async collectUpstreamInputs(
@@ -1500,7 +1467,7 @@ export class WorkflowExecutor {
     return {
       editInputs: await resolveEditInputs(this.store, projectId, node, resolvedImages[0],
         mergedRefPaths, canAccessProject),
-      promptParts: [...promptParts, ...consistency.promptSnippets],
+      promptParts,
       missingDirectInput: missingImageInput,
       missingImageInput: missingImageInput || resolvedImages.length !== imageEntries.length ||
         (normalizeImageMode(node.data.mode, node.data.model) !== 'upscale' && Boolean(consistency.missingRef)),
@@ -1659,7 +1626,7 @@ export class WorkflowExecutor {
       ? await this.providers.implicitVideoModel?.(effectiveNode, canvas, plannedUpstreamNodeIds) : undefined;
     const upstream = await this.collectUpstreamInputs(project, canvas, effectiveNode, plannedUpstreamNodeIds,
       canAccessProject, signal, implicit, branch);
-    const combinedPrompt = await this.composePrompt(effectiveNode, upstream.promptParts);
+    const combinedPrompt = await composePrompt(this.store, project, canvas, effectiveNode, upstream.promptParts);
     const hasDirectOrMissingImage = upstream.directImagePaths.length > 0 || upstream.missingDirectImages.length > 0;
     const hasDirectOrMissingVideo = upstream.videoClipPaths.length > 0 || upstream.missingVideos.length > 0;
     const videoMode = effectiveNode.type === 'video'
@@ -1704,28 +1671,6 @@ export class WorkflowExecutor {
       throw new NodeValidationError(issue.message, issue.code);
     }
     return { upstream, combinedPrompt, videoMode, firstFramePath, lastFramePath, context };
-  }
-
-  private async composePrompt(
-    node: CanvasNode,
-    upstreamPromptParts: string[],
-  ): Promise<string> {
-    // Visual style/palette/composition/camera presets must never pollute audio dialogue/SFX prompts.
-    const presetSnippets =
-      node.type === 'audio' ? [] : await this.resolvePresetSnippets(node);
-    const existingBlocks = [node.data.prompt?.trim(), ...upstreamPromptParts].filter(
-      (p): p is string => Boolean(p && p.length > 0),
-    );
-    const missingPresetSnippets = presetSnippets.filter((snippet, index) => {
-      const trimmed = snippet.trim();
-      if (!trimmed) return false;
-      const protectedSnippets = presetSnippets
-        .filter((_, otherIndex) => otherIndex !== index)
-        .map((other) => other.trim())
-        .filter(Boolean);
-      return !existingBlocks.some((block) => hasDelimitedPresetSnippet(block, trimmed, protectedSnippets));
-    });
-    return [...existingBlocks, ...missingPresetSnippets].join('\n\n');
   }
 
   async recoverVideoOrder(projectId: string, orderId: string, canAccessProject?: ProjectAccess) {
@@ -1956,7 +1901,7 @@ export class WorkflowExecutor {
     const account = images && (!!pending || await images.accountImage(this.providers, effectiveNode,
       requiredProviderId, options.signal, validationContext).catch(preflightFailure));
     const imageFingerprint = account && reviewInputs ? reviewFingerprint(reviewInputs) : '';
-    const changedImage = !!pending && pending.inputFingerprint !== imageFingerprint;
+    let changedImage = false;
     let imageInputs = !pending && !accepted && (effectiveNode.type === 'video' || effectiveNode.type === 'image')
       ? imageInputSnapshot(canvas, effectiveNode, project.entities, reviewInputs?.imageDigest) : undefined;
     let rejectedImage = targetNode.data.rejectedImage;
@@ -2162,7 +2107,9 @@ export class WorkflowExecutor {
         verified = await verifyChoice();
         if (account) {
           if (guarded && !pending) await images.settleImageReceipt(file, current, receipt);
-          batch = new images.ImageBatch(file, current, requestedCount, imageFingerprint,
+          const batchKey = verified?.batchKey ?? imageFingerprint;
+          changedImage = !!pending && pending.inputFingerprint !== batchKey;
+          batch = new images.ImageBatch(file, current, requestedCount, batchKey,
             manualMedia, jobId, guarded ? receipt.completionDigest : undefined, pending, choice?.action === 'all');
           if (!pending) batch.rememberExpand(validationContext.expandInput?.expand);
           else validationContext.expandInput = await submittedExpand(this.store, project.id, pending.expand, options.canAccessProject);
@@ -2529,7 +2476,7 @@ export class WorkflowExecutor {
         const fill = verified?.fill;
         const batch = media?.videoBatchRun(
             choice ? undefined : media.previousVideoAttempt(project, canvas.id, currentNode), batchCount,
-            reviewInputs ? reviewFingerprint(reviewInputs) : randomUUID(), supersededOrder?.id, fill?.video);
+            fill?.batchKey ?? (reviewInputs ? reviewFingerprint(reviewInputs) : randomUUID()), supersededOrder?.id, fill?.video);
         const savedRefs: AssetRef[] = fill?.prior.slice() ?? [];
         let totalVideoCost = 0;
         let hasVideoProviderCost = false;
@@ -3002,7 +2949,7 @@ export class WorkflowExecutor {
           : {}),
       };
       const appendTake = await prepareTakeHistory(this.store, project.id, take, videoOrder ? latestNode : currentNode,
-        pending ? pending.inputFingerprint : reviewInputs ? reviewFingerprint(reviewInputs, submittedVideoSpec) : undefined, options.canAccessProject);
+        !changedImage && reviewInputs ? reviewFingerprint(reviewInputs, submittedVideoSpec) : undefined, options.canAccessProject);
       if (!pending && !latestNode.data.model && !options.overrides?.model && usedModel) {
         updatePatch.model = usedModel;
         if (usedProviderId) {
@@ -3638,7 +3585,9 @@ export class WorkflowExecutor {
     const scheduled = isAdaptation && !guarded && project.adaptationMeta && this.providers.reviewVideo
       ? shootingSchedule(initialCanvas, targetIds) : initialCanvas;
     const dependencies = withReferenceDependencies(scheduled, project.entities);
-    const plan = scheduleWorkflow(dependencies, targetIds, project.entities);
+    const nodes = scheduled.nodes.filter(n => (!targetIds || targetIds.has(n.id)) && !isWorkflowSource(scheduled, n));
+    const plan = scheduleWorkflow(dependencies, nodes, project.entities);
+    if (!plan) throw new Error('Workflow graph contains a cycle; please remove circular edges');
     let levels = plan.levels;
     if (options.referenceReviews?.size) {
       const planned = new Set(levels.flat().map(n => n.id));
@@ -3701,8 +3650,9 @@ export class WorkflowExecutor {
               const failure = await branch.check(async () => {
                 const { context } = await this.prepareAndValidateNodeInputs(project, initialCanvas, node, planned,
                   options.signal, options.canAccessProject, options.referenceReviews?.get(node.id), { branch });
-                await validateBindings(this.providers, [node], options.signal,
+                const edits = await validateBindings(this.providers, [node], options.signal,
                   new Map([[node.id, { ...context, requireProvider: !!requiredProviderId, syncBinding }]]), undefined, true);
+                if (edits?.has(node.id)) plan.references.delete(node.id);
               });
               if (failure) blocked.set(node.id, failure);
               options.signal?.throwIfAborted();

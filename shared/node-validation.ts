@@ -1,5 +1,5 @@
 import { upscaleInputIssue, videoUpscaleProtocol } from './video-upscale.ts';
-import { workflowLevels, referencePlan, withReferenceDependencies, assetEntryKey, isFramePort, upstreamTextParts, connectedImageAssets, referenceRoleConflict } from './canvas-inputs.ts';
+import { lockedReferenceImages, workflowLevels, referencePlan, withReferenceDependencies, assetEntryKey, isFramePort, upstreamTextParts, connectedImageAssets, referenceRoleConflict } from './canvas-inputs.ts';
 export { upstreamTextParts, connectedImageAssets, referenceRoleConflict } from './canvas-inputs.ts';
 import { referenceImageIssue, referenceIssue, referenceLinkIssue, referenceProtocol, unsupportedReferenceOptions, validReferenceLinks } from './video-references.ts';
 import singleImage from './single-reference-image.json' with { type: 'json' };
@@ -1424,6 +1424,52 @@ export function formatWorkflowValidationIssue(
   };
 }
 
+function readsSheets(canvas: CanvasDocument, node: CanvasNode, scheduled: ReadonlySet<string>) {
+  if (node.type === 'image') return normalizeImageMode(node.data.mode, node.data.model) !== 'upscale';
+  if (node.type !== 'video') return false;
+  const direct = canvasMediaInputs(node, getOrderedIncomingEntries(canvas, node.id), scheduled);
+  const mode = resolveCanvasVideoMode(canvas, node, direct.imageEntries.length > 0);
+  return mode === 'image-to-video' || mode === 'reference-to-video' || mode === 'video-to-video';
+}
+
+// Preserve the topological order, including the order between sheets that read
+// one another. A reader before a sheet sees its saved version. A reader after
+// it waits for the new version, but a failed sheet isn't a failed wire.
+export function scheduleWorkflow(canvas: CanvasDocument, nodes: CanvasNode[], entities?: readonly StoryEntity[]) {
+  const levels = workflowLevels(canvas, nodes);
+  if (!levels) return;
+  const scheduled = new Set(nodes.map(node => node.id));
+  const sheets = new Set(lockedReferenceImages(canvas, entities).map(n => n.id).filter(id => scheduled.has(id)));
+  const references = new Map<string, string[]>();
+  if (!sheets.size) return { levels, references };
+  const earlier = new Set<string>();
+  const ordered = levels.flatMap(level => {
+    const groups: CanvasNode[][] = [[]];
+    let readers = false;
+    for (const node of level) {
+      const reads = readsSheets(canvas, node, scheduled);
+      if (reads) {
+        const refs = lockedReferenceImages(canvas, entities, node.id).filter(n => earlier.has(n.id));
+        if (refs.length) references.set(node.id, refs.map(n => n.id));
+      }
+      if (sheets.has(node.id)) {
+        earlier.add(node.id);
+        if (readers) groups.push([]);
+        groups.at(-1)!.push(node);
+        groups.push([]);
+        readers = false;
+      } else if (reads) {
+        groups.at(-1)!.push(node);
+        readers = true;
+      } else {
+        groups[0].push(node);
+      }
+    }
+    return groups.filter(group => group.length);
+  });
+  return { levels: ordered, references };
+}
+
 export function* workflowInputIssues(
   canvas: CanvasDocument | undefined,
   nodeIds?: readonly string[],
@@ -1438,7 +1484,7 @@ export function* workflowInputIssues(
   const nodes = canvas.nodes.filter(n => (!targetSet || targetSet.has(n.id)) && !isWorkflowSource(canvas, n));
   if (nodes.length === 0) return;
 
-  const levels = workflowLevels(withReferenceDependencies(canvas, entities), nodes);
+  const levels = scheduleWorkflow(withReferenceDependencies(canvas, entities), nodes, entities)?.levels;
   if (!levels) return; // The executor reports cycles.
 
   const completedInEarlierLevels = new Set<string>();

@@ -1,3 +1,6 @@
+import { validateCanvasWorkflow } from '../server/mcp/canvas-validate.ts';
+import { validateCanvasWorkflowInputs } from '../shared/node-validation.ts';
+import { confirmRun } from '../server/workflows/run-review.ts';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
@@ -43,6 +46,7 @@ async function setup(t: TestContext, { slots = 1, nodes, links = [], locked = []
   });
 
   const images: { id: string; refs: string[] }[] = [];
+  const videoCalls: string[] = [];
   const videos = new Map<string, string[]>();
   const nameOf = (prompt: string) => Object.keys(nodes).find(id => prompt.startsWith(id))!;
   const cancel = new Set<string>();
@@ -68,6 +72,7 @@ async function setup(t: TestContext, { slots = 1, nodes, links = [], locked = []
       return { model: 'mock', outputs: [{ buffer: makeValidPng(images.length), mimeType: 'image/png' }] };
     },
     generateVideo: async ({ prompt, firstFramePath, referenceImagePaths }) => {
+      videoCalls.push(nameOf(prompt));
       videos.set(nameOf(prompt), [...new Set([...(firstFramePath ? [firstFramePath] : []), ...(referenceImagePaths ?? [])])]);
       return { model: 'mock', outputs: [{ buffer: VALID_MP4_BUFFER, mimeType: 'video/mp4' }] };
     },
@@ -88,7 +93,7 @@ async function setup(t: TestContext, { slots = 1, nodes, links = [], locked = []
     for (const file of sheet) assert.ok(reader.includes(file), 'missing a fresh character image');
     assert.ok(!reader.includes(old.get(id) ?? ''), 'used an outdated character image');
   };
-  return { store, cancel, delayed, executor, ids, run, count, images, videos, failing, assertFresh };
+  return { store, videoCalls, cancel, delayed, executor, ids, run, count, images, videos, failing, assertFresh };
 }
 
 const clipNode: [NodeType, Partial<CanvasNodeData>] = ['video', { model: 'clip', providerId: 'studio', mode: 'reference-to-video' }];
@@ -302,3 +307,87 @@ test('an inferred text-only shot does not need a blocked sheet', async t => {
   assert.equal(s.images.length, 0);
   assert.deepEqual(s.videos.get('text'), []);
 });
+
+test('web, confirmation and MCP schedule a fresh sheet before inferred MiniMax', async t => {
+  const s = await setup(t, { nodes: { sheet: image(), shot: ['video', { model: 'local/minimax-h3-ref2va' }] }, locked: ['sheet'] });
+  const canvas = await s.store.getCanvas(...s.ids);
+  const project = await s.store.getProject(s.ids[0]);
+  const rows = canvas.nodes.map(n => ({ id: n.id, label: n.id, state: 'blocked' as const, choices: [{}] }));
+  const report = await validateCanvasWorkflow({ canvas, entities: project.entities, checkModels: false });
+  assert.deepEqual(report.executionLevels, [['sheet'], ['shot']]);
+  assert.deepEqual(report.issues, []);
+  assert.equal(validateCanvasWorkflowInputs(canvas, undefined, 'en-US', project.entities), null);
+  confirmRun({ signature: 'run', rows }, { signature: 'run', selections: { sheet: 0, shot: 0 } }, canvas, [], project);
+  const { outputs } = await s.run();
+  assert.deepEqual(s.videos.get('shot'), await outputs('sheet'));
+});
+
+for (const concurrency of [1, 2, 3]) {
+  test(`only implicit reader is blocked (workers=${concurrency})`, async t => {
+    const s = await setup(t, { nodes: { sheet: image(), shot: clipNode }, locked: ['sheet'] });
+    const inputAssets = await Promise.all([1, 2].map(i => s.store.saveAssetBuffer(s.ids[0],
+      { filename: i + '.png', kind: 'image', buffer: makeValidPng(i) })));
+    await s.store.updateNode(...s.ids, 'shot', { data: { inputAssets } });
+    const { job } = await s.run(concurrency);
+    assert.match(job.error ?? '', limit);
+    assert.deepEqual(s.images, []);
+    assert.equal(s.videos.size, 0);
+  });
+
+  for (const wired of [false, true]) {
+    test(`reader depends on blocked video (wired=${wired}, workers=${concurrency})`, async t => {
+      const links: Link[] = [['sheet', 'clip'], ['clip', 'edit']];
+      if (wired) links.push(['sheet', 'edit']);
+      const s = await setup(t, { nodes: { sheet: image(4), clip: clipNode, edit: ['video', { mode: 'video-to-video' }] },
+        links, locked: ['sheet'] });
+      await s.run(concurrency);
+      assert.deepEqual(s.images, []);
+      assert.equal(s.videos.size, 0);
+    });
+  }
+
+  test(`native video edit beside blocked shot (workers=${concurrency})`, async t => {
+    const s = await setup(t, { nodes: { sheet: image(4), clip: clipNode, cut: ['video', { model: 'native', mode: 'video-to-video' }] },
+      links: [['sheet', 'clip']], locked: ['sheet'] });
+    const video = await s.store.saveAssetBuffer(s.ids[0], { filename: 'cut.mp4', kind: 'video', buffer: VALID_MP4_BUFFER });
+    await s.store.updateNode(...s.ids, 'cut', { data: { inputAssets: [video] } });
+    const { outputs } = await s.run(concurrency);
+    assert.equal(s.images.length, 4);
+    assert.equal(s.videos.size, 1);
+    assert.deepEqual(s.videos.get('cut'), await outputs('sheet'));
+  });
+
+  test(`a failed wired edit cannot forward its source or old output (workers=${concurrency})`, async t => {
+    const s = await setup(t, { existing: true, nodes: { sheet: image(1, { mode: 'image-to-image' }),
+      fresh: image(1, { outputAssets: [] }), wired: clipNode, optional: clipNode }, links: [['sheet', 'wired']], locked: ['sheet', 'fresh'] });
+    const source = await s.store.saveAssetBuffer(s.ids[0], { filename: 'source.png', kind: 'image', buffer: makeValidPng(11) });
+    await s.store.updateNode(...s.ids, 'sheet', { data: { inputAssets: [source] } });
+    s.failing.add('sheet');
+    const { outputs } = await s.run(concurrency);
+    assert.equal(s.images.length, 2);
+    assert.ok(s.images[0].refs.includes(await s.store.resolveAssetAbsolutePath(s.ids[0], source.relativePath)));
+    assert.deepEqual(s.images[1].refs, []);
+    assert.deepEqual(s.videoCalls, ['optional']);
+    assert.deepEqual(s.videos.get('optional'), await outputs('fresh'));
+  });
+
+  for (const reverse of [false, true]) {
+    test(`repaired character locks follow each shot (reverse=${reverse}, workers=${concurrency})`, async t => {
+      const s = await setup(t, { nodes: { first: image(), second: image(), left: clipNode, right: clipNode, unresolved: clipNode },
+        locked: ['first', 'second'] });
+      const cast = (await s.store.getProject(s.ids[0])).entities!.map((entity, index) => ({
+        ...entity, lockRecovery: { legacyId: 'shared', shots: [entity.refNodeId!, index ? 'right' : 'left']
+          .map(nodeId => ({ canvasId: s.ids[1], nodeId })) },
+      }));
+      await s.store.updateProject(s.ids[0], { entities: reverse ? cast.reverse() : cast });
+      await s.store.updateCanvas(...s.ids, { consistencyLock: { locked: true, characterIds: ['shared'] } });
+      s.delayed.add(reverse ? 'second' : 'first');
+      const { job, outputs } = await s.run(concurrency);
+      assert.equal(s.images.length, 2);
+      assert.deepEqual(s.videoCalls.sort(), ['left', 'right']);
+      assert.deepEqual(s.videos.get('left'), await outputs('first'));
+      assert.deepEqual(s.videos.get('right'), await outputs('second'));
+      assert.deepEqual(job.nodeFailures?.map(f => f.nodeId), ['unresolved']);
+    });
+  }
+}

@@ -9,7 +9,7 @@ import { VIDEO_REPLAY_WINDOW_MS } from '../../shared/video-order-inputs.ts';
 import type { ProjectAccess } from '../projects/source-access.ts';
 import type { ProjectStore } from '../projects/store.ts';
 import { chargedImage, imageLedger, reconcile, unresolved } from './image-batches.ts';
-import { captureRunInputs, fingerprint } from './run-review.ts';
+import { captureRunInputs, fingerprint, verifiedLegacyFingerprint } from './run-review.ts';
 import { deliveryOrder } from './video-orders.ts';
 
 export async function mediaOwner(options?: GetAccountStatusOptions) {
@@ -22,6 +22,7 @@ type Snapshot = Owner & {
   total: number;
   inputFingerprint: string;
   records: unknown;
+  prompts: (string | undefined)[];
   prior: AssetRef[];
   saved: number;
   blocked?: boolean;
@@ -52,6 +53,8 @@ function imageSnapshot(project: ProjectMetadata, canvasId: string, node: CanvasN
   const saved = items.filter(i => i.status === 'saved').length;
   if (!pending.length && saved === total) return;
   return {
+    prompts: items.filter(item => item.status === 'saved').map(item =>
+      node.data.takeHistory?.find(take => take.id === 'take-' + item.key)?.prompt),
     ...batch, retire, charged, records: items, saved, pending: pending[0], prior: [],
     restartOnly: image.blocked,
     blocked: (image.blocked && pending.length > 0) || pending.length > 1 || items.length !== total || items.some((item, i) =>
@@ -109,6 +112,7 @@ function videoSnapshot(project: ProjectMetadata, canvasId: string, node: CanvasN
   }
   if (!open && !blocked && (prior.length === batch.total || history === 'replaced')) return;
   return {
+    prompts: records.map(order => order.take.prompt),
     ...last, ...batch, charged, records, prior, saved: prior.length, video: last,
     restartOnly: history !== 'current', blocked: blocked || !!open && (open !== last || history !== 'current'),
     pending: open && { taskId: open.taskId, firstSubmittedAt: open.batch?.firstSubmittedAt },
@@ -151,7 +155,10 @@ export async function mediaRetry(store: ProjectStore, projectId: string, canvasI
   });
   const key = inputs && fingerprint(inputs);
   const total = Math.max(1, Math.min(4, Math.round(node.data.batchCount ?? 1)));
-  const same = snapshot.total === total && key === snapshot.inputFingerprint;
+  const legacy = inputs && key !== snapshot.inputFingerprint
+    ? await verifiedLegacyFingerprint(store, project, canvas, node, inputs, snapshot.prompts) : undefined;
+  const same = snapshot.total === total && !!key && (key === snapshot.inputFingerprint || (!!legacy && legacy === snapshot.inputFingerprint));
+  const batchKey = same ? snapshot.inputFingerprint : undefined;
   const { pending, saved, prior, video, retire } = snapshot;
   const age = Date.now() - (pending?.firstSubmittedAt ?? NaN);
   let state: MediaRetry['state'] = 'check';
@@ -164,9 +171,9 @@ export async function mediaRetry(store: ProjectStore, projectId: string, canvasI
     else if (pending && age >= 0 && same && (!video || video.batch?.requestBody)) state = 'retry';
     else if (!pending && key) state = same ? 'partial' : 'changed';
   }
-  const version = digest(JSON.stringify([projectId, canvasId, nodeId, node.type, node.data.lastJobId, key, state, snapshot.records]));
+  const version = digest(JSON.stringify([projectId, canvasId, nodeId, node.type, node.data.lastJobId, key, batchKey, state, snapshot.records]));
   const view: MediaRetry = { version, state, total, remaining: same ? total - saved : total };
-  return { view, key, prior, video, saved, inputs, retire };
+  return { view, key, batchKey, prior, video, saved, inputs, retire };
 }
 
 export async function verifyMediaChoice(store: ProjectStore, projectId: string, canvasId: string, nodeId: string,
@@ -178,12 +185,14 @@ export async function verifyMediaChoice(store: ProjectStore, projectId: string, 
   }
   if (current && current.view.version === choice.version) {
     const { state } = current.view;
-    if (choice.action === 'recover' && (state === 'lookup' || (state === 'retry' && (!prepared || prepared === current.key)))) return;
+    if (choice.action === 'recover' && (state === 'lookup' || (state === 'retry' && (!prepared || prepared === current.key)))) {
+      return { batchKey: prepared === current.key ? current.batchKey : undefined };
+    }
     const key = choice.action === 'all' && reviewed && current.inputs
       ? fingerprint({ ...current.inputs, inputs: { ...current.inputs.inputs, ...reviewed } })
       : current.key;
     if (prepared && key === prepared) {
-      if (state === 'partial' && choice.action === 'fill') return { fill: current };
+      if (state === 'partial' && choice.action === 'fill') return { fill: current, batchKey: current.batchKey };
       if ((state === 'partial' || state === 'changed' || state === 'charged') && choice.action === 'all') {
         const { retire, video } = current;
         return { retire(canvas: CanvasDocument, job: string, take: string) {

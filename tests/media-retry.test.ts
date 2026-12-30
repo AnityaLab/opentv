@@ -1,4 +1,5 @@
-import { reviewRun } from '../server/workflows/run-review.ts';
+import { createHash } from 'node:crypto';
+import { captureRunInputs, reviewRun, takeFingerprints } from '../server/workflows/run-review.ts';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { readFile, writeFile } from 'node:fs/promises';
@@ -222,8 +223,28 @@ test('disabled server has no retry endpoint or capability flag', async t => {
   assert.deepEqual(keys(), []);
 });
 
-for (const recover of [false, true]) {
-  test(`rewiring character instructions invalidates a ${recover ? 'recovered take' : 'partial batch'}`, async t => {
+async function useMainFingerprint({ args, store, project }: Awaited<ReturnType<typeof setup>>) {
+  const ids = [args[0], args[1]] as const;
+  // Main hashed direct wires only, in persisted edge order.
+  const canvas = await store.getCanvas(...ids);
+  const node = canvas.nodes[0];
+  const { inputs, aspectRatio, entities, lock, files } = await captureRunInputs(store, project, canvas, node, undefined);
+  const wires = canvas.edges.filter(edge => edge.target === node.id).map(edge => {
+    const data = canvas.nodes.find(n => n.id === edge.source)!.data;
+    return [edge, data.activeTakeIndex, data.outputText, data.outputAssets, data.prompt];
+  });
+  const legacy = createHash('sha256').update(JSON.stringify([...args, inputs, wires, aspectRatio, entities, lock, files])).digest('hex');
+  const db = new DatabaseSync(imageLedger(project.rootDir, args[1], args[2]));
+  try {
+    db.prepare("UPDATE batches SET data=json_set(data,'$.inputFingerprint',?)").run(legacy);
+  } finally { db.close(); }
+  return legacy;
+}
+
+for (const scenario of ['partial batch', 'recovered take', 'legacy recovery', 'edit before legacy recovery']) {
+  test(`rewiring character instructions invalidates reuse (${scenario})`, async t => {
+    const recover = scenario !== 'partial batch';
+    const editBeforeRecovery = scenario === 'edit before legacy recovery';
     const f = await setup(t, 'image', 2);
     const { store, args, state } = f;
     const ids = [args[0], args[1]] as const;
@@ -240,13 +261,18 @@ for (const recover of [false, true]) {
     assert.ok(!(await f.submit()).ok);
     f.clear();
     state.imagePollUnauthorized = false;
+    if (scenario.includes('legacy')) await useMainFingerprint(f);
     const choice = await f.choose(recover ? 'recover' : 'fill');
-    if (recover) {
+    if (recover && !editBeforeRecovery) {
       assert.equal((await f.submit(choice)).status, 200);
       assert.equal(await review(), 'reuse');
-    } else assert.equal((await f.view())?.state, 'partial');
+    } else if (!recover) assert.equal((await f.view())?.state, 'partial');
     const keys = f.keys();
     await store.connectNodes(...ids, { source: character.id, target: script.id, sourceHandle: 'out_text', targetHandle: 'prompt' });
+    if (editBeforeRecovery) {
+      assert.equal((await f.submit(choice)).status, 409);
+      assert.equal((await f.submit(await f.choose('recover'))).status, 200);
+    }
     if (recover) assert.equal(await review(), 'run');
     else {
       assert.equal((await f.view())?.state, 'changed');
@@ -272,6 +298,69 @@ test('reordering character instructions invalidates a fill before dispatch', asy
   const keys = f.keys();
   const canvas = await store.getCanvas(...ids);
   await store.updateCanvas(...ids, { nodes: canvas.nodes.reverse() });
+  assert.equal((await f.view())?.state, 'changed');
+  assert.equal((await f.submit(choice)).status, 409);
+  assert.deepEqual(f.keys(), keys);
+});
+
+for (const prompts of [['North', 'South'], ['North', 'North'], ['Long'.repeat(1500), 'South'], ['Storyboard']]) {
+  test(`main saves reusable instructions and fills one missing image (${prompts.map(p => p.slice(0, 8))})`, async t => {
+    const f = await setup(t, 'image', 2);
+    const { args, project, store } = f;
+    const ids = [args[0], args[1]] as const;
+    for (const prompt of prompts) {
+      const { node } = await store.addNode(...ids, prompts.length === 1 ? { type: 'script', data: {
+        mode: 'manual', prompt, storyIdea: 'Story',
+        scriptShots: [{ id: '1', index: 1, title: 'Arrival', durationSec: 5, scene: 'Station', visualPrompt: 'Train' }],
+      } } : { type: 'text', data: { prompt } });
+      await store.connectNodes(...ids, { source: node.id, target: args[2], sourceHandle: 'out_text', targetHandle: 'prompt' });
+    }
+    f.fault(1);
+    assert.ok(!(await f.submit()).ok);
+    f.clear();
+    const legacy = await useMainFingerprint(f);
+    const partial = (await store.getCanvas(...ids)).nodes[0].data.takeHistory!;
+    const submitted = partial[0].prompt;
+    for (const prompt of ['', submitted.slice(0, -1)]) {
+      await store.updateNode(...args, { data: { takeHistory: [{ ...partial[0], prompt }] } });
+      assert.equal((await f.view())?.state, 'changed');
+    }
+    await store.updateNode(...args, { data: { takeHistory: partial } });
+    const count = f.keys().length;
+    assert.equal((await f.view())?.state, 'partial');
+    assert.equal((await f.view())?.remaining, 1);
+    await f.reopen().runNode(...args, { mediaChoice: await f.choose() });
+    assert.equal(f.keys().length, count + 1);
+    const data = (await store.getCanvas(...ids)).nodes[0].data;
+    const takeHistory = data.takeHistory!;
+    const take = takeHistory.at(-1)!;
+    Object.assign(take, await takeFingerprints(store, project.id, legacy, data.outputAssets!, undefined));
+    const review = async () => (await reviewRun(store, ...ids, { nodeIds: [args[2]] },
+      (await store.getCanvas(...ids)).revision!, [], () => true, f.studio.providers)).rows[0].state;
+    await store.updateNode(...args, { data: { takeHistory } });
+    assert.equal(await review(), 'reuse');
+    take.prompt = '';
+    await store.updateNode(...args, { data: { takeHistory } });
+    assert.equal(await review(), 'run');
+  });
+}
+
+test('changing a repaired character selection invalidates a pending fill', async t => {
+  const f = await setup(t, 'image', 2);
+  const { args, store } = f;
+  const select = (selected: string) => store.updateProject(args[0], { entities: ['Lee', 'Sam'].map(name => ({
+    name, id: name, description: '', kind: 'character' as const, visualPrompt: 'red coat',
+    lockRecovery: { legacyId: 'shared', shots: name === selected ? [{ canvasId: args[1], nodeId: args[2] }] : [] },
+  })) });
+  await select('Lee');
+  await store.updateCanvas(args[0], args[1], { consistencyLock: { locked: true, characterIds: ['shared'] } });
+  f.fault(1);
+  assert.ok(!(await f.submit()).ok);
+  f.clear();
+  assert.match(f.state.requests[0].body, /Lee: red coat/);
+  const choice = await f.choose();
+  const keys = f.keys();
+  await select('Sam');
   assert.equal((await f.view())?.state, 'changed');
   assert.equal((await f.submit(choice)).status, 409);
   assert.deepEqual(f.keys(), keys);
