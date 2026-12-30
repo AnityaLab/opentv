@@ -406,17 +406,23 @@ test('Home preserves the peer workspace draft when typing during a project list 
   failList = false;
   await page.click(notice + ' button');
   await page.waitForSelector(notice, { hidden: true });
-  await page.type(home, ' more');
   const value = () => page.$eval(home, el => (el as HTMLTextAreaElement).value);
-  assert.equal(await value(), ' tail more');
+  // The retry confirmed workspace B, so its draft replaces the text that had no owner.
+  assert.equal(await value(), 'B-original');
+  await page.$eval(home, el => {
+    const input = el as HTMLTextAreaElement;
+    input.setSelectionRange(input.value.length, input.value.length);
+  });
+  await page.type(home, ' more');
+  assert.equal(await value(), 'B-original more');
   refresh.resolve();
   startup.resolve();
   await page.waitForSelector(home + '[data-draft-ready="true"]');
-  assert.equal(await value(), 'B-original');
+  assert.equal(await value(), 'B-original more');
   switching = false;
   await page.reload();
   await page.waitForSelector(home + '[data-draft-ready="true"]');
-  assert.equal(await value(), 'B-original');
+  assert.equal(await value(), 'B-original more');
 });
 
 for (const [signedIn, edit] of [[false, 'edit'], [false, 'clear'], [true, 'edit'], [true, 'clear']] as const) {
@@ -547,6 +553,94 @@ for (const outcome of ['fails', 'confirms the workspace', 'changes the workspace
     assert.equal(await reopen(original), 'early tail');
     assert.equal(await reopen(other), 'other draft');
   });
+}
+
+for (const outcome of ['fails', 'confirms the workspace', 'changes the workspace']) {
+  for (const edit of ['rewrite', 'clear']) {
+    test(`Home keeps a ${edit} made after a list retry when the peer refresh ${outcome}`, { timeout: 30000 }, async context => {
+      const studio = await openStudio(context);
+      if (!studio) return;
+      const { page, url } = studio;
+      const home = '[data-testid="home-composer-input"]';
+      const notice = '[data-testid="project-list-notice"]';
+      const original = { signedIn: true, userId: 'creator', workspaceId: 'A' };
+      const other = { ...original, workspaceId: 'B' };
+      let account = other;
+      let pending = false;
+      let failList = false;
+      const startup = Promise.withResolvers<void>();
+      const refreshing = Promise.withResolvers<void>();
+      const refresh = Promise.withResolvers<void>();
+      const peer = await page.browserContext().newPage();
+      await peer.goto(url + '/api/projects');
+      await page.bringToFront();
+      await page.setRequestInterception(true);
+      page.on('request', async request => {
+        const { pathname, search } = new URL(request.url());
+        const json = (body: unknown) => request.respond({ contentType: 'application/json', body: JSON.stringify(body) });
+        if (pathname === '/api/projects' && request.method() === 'GET') {
+          if (failList) return request.respond(failedResponse);
+          return json({ projects: [], draftScope: JSON.stringify([account.userId, account.workspaceId]) });
+        }
+        if (pathname === '/api/account/status') {
+          if (pending && !search) await startup.promise;
+          else if (pending) {
+            refreshing.resolve();
+            await refresh.promise;
+            if (outcome === 'fails') return request.respond(failedResponse);
+            return json({ account: outcome === 'changes the workspace' ? other : original });
+          }
+          return json({ account });
+        }
+        return request.continue();
+      });
+      const value = () => page.$eval(home, el => (el as HTMLTextAreaElement).value);
+      async function reopen(identity: typeof original) {
+        account = identity;
+        pending = false;
+        await page.goto(url);
+        await page.waitForSelector(home + '[data-draft-ready="true"]');
+        return value();
+      }
+      await reopen(other);
+      await page.type(home, 'other draft');
+      await reopen(original);
+      await page.type(home, 'original draft');
+      pending = true;
+      failList = true;
+      await page.goto(url, { waitUntil: 'domcontentloaded' });
+      await page.waitForSelector(notice);
+      await page.waitForSelector(home + '[data-draft-ready="false"]');
+      await page.type(home, 'early');
+      const session = await peer.createCDPSession();
+      await session.send('DOMStorage.enable');
+      const storageId = { securityOrigin: new URL(url).origin, isLocalStorage: true };
+      await session.send('DOMStorage.setDOMStorageItem', {
+        storageId,
+        key: 'opentv.accountChanged', value: 'updated:1',
+      });
+      await refreshing.promise;
+      await page.type(home, ' tail');
+      failList = false;
+      await page.click(notice + ' button');
+      await page.waitForSelector(notice, { hidden: true });
+      await page.$eval(home, el => (el as HTMLTextAreaElement).select());
+      await page.keyboard.press('Backspace');
+      const kept = edit === 'clear' ? '' : 'rewritten';
+      if (kept) await page.type(home, kept);
+      assert.equal(await value(), kept);
+      const answered = page.waitForResponse(response => response.url().includes('/api/account/status?'));
+      refresh.resolve();
+      await answered;
+      await context.waitFor(async () => assert.equal(await value(), outcome === 'changes the workspace' ? 'other draft' : kept));
+      startup.resolve();
+      assert.equal(await reopen(original), kept);
+      assert.equal(await reopen(other), 'other draft');
+      const { entries } = await session.send('DOMStorage.getDOMStorageItems', { storageId });
+      assert.match(JSON.stringify(entries), /other draft/);
+      assert.doesNotMatch(JSON.stringify(entries), /early| tail/);
+    });
+  }
 }
 
 for (const scenario of ['accepted', 'edited', 'failed', 'attachment signed out', 'attachment signed in']) {

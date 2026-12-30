@@ -6,7 +6,7 @@ export function useHomeDraftScope() {
   const drafts = useAppStore(s => s.preferences);
   const scope = useAppStore(s => s.startupDraftScope);
   const startup = useAppStore(s => s.startupHomePrompt);
-  if (account || !scope || startup.peerChange) {
+  if (account || !scope) {
     return { drafts, scope: agentDraftScope(account), storageKey: homeDraftKey(account), startup: account ? undefined : startup };
   }
   return { drafts, scope, storageKey: scope === 'local' ? 'homeDraft' : 'homeDraft.' + scope };
